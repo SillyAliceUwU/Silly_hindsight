@@ -6,7 +6,17 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from hindsight_api.engine.reflect.agent import _execute_tool, _summarize_input
+# The mental-model tool cases assert the SQL predicate the tool builds
+# (`(tags IS NULL OR tags = '{}')`) off a mocked connection. A store that owns those rows is never
+# handed that connection and builds no such query, so the assertion has no subject.
+pytestmark = pytest.mark.memory_backend_incompatible
+
+from hindsight_api.engine.reflect.agent import (
+    ReflectToolTokenLimits,
+    _execute_tool,
+    _summarize_input,
+    _resolve_tool_arg_ceiling,
+)
 from hindsight_api.engine.reflect.tools import (
     _document_metadata_from_retain_params,
     tool_expand,
@@ -35,6 +45,10 @@ class _FakeReflectConnection:
                     "document_id": self.document_id,
                     "fact_type": "experience",
                     "context": "preference",
+                    "tags": [],
+                    "occurred_start": None,
+                    "occurred_end": None,
+                    "mentioned_at": None,
                 }
             ]
 
@@ -86,6 +100,10 @@ class _FakeMultiMemoryConnection:
                     "document_id": None,
                     "fact_type": "experience",
                     "context": "preference",
+                    "tags": [],
+                    "occurred_start": None,
+                    "occurred_end": None,
+                    "mentioned_at": None,
                 }
                 for memory_id in requested
                 if memory_id in self.texts
@@ -107,7 +125,9 @@ async def test_tool_search_mental_models_exact_empty_scope_selects_global_models
     conn.fetch = AsyncMock(return_value=[])
 
     result = await tool_search_mental_models(
-        memory_engine=MagicMock(),
+        # AsyncMock, not MagicMock: the tool awaits the engine's batched staleness
+        # check for whatever rows come back, including none.
+        memory_engine=AsyncMock(),
         conn=conn,
         bank_id="test-global-mental-model-scope",
         query="global summary",
@@ -125,6 +145,10 @@ async def test_tool_search_mental_models_exact_empty_scope_selects_global_models
 
 
 @pytest.mark.asyncio
+# Seeds memories through a mocked connection, which a store-owned bank never reads — the
+# memories read routes to the store and finds nothing. The store-backed equivalent is
+# tests/test_reflect_expand_store_reads.py, which goes through a real retain.
+@pytest.mark.memory_backend_incompatible
 async def test_tool_expand_pairs_each_memory_id_with_its_own_memory() -> None:
     """An invalid memory_id must not shift the memories returned for the ids after it."""
     first = uuid.uuid4()
@@ -137,6 +161,9 @@ async def test_tool_expand_pairs_each_memory_id_with_its_own_memory() -> None:
         bank_id="test-reflect-expand-pairing",
         memory_ids=["not-a-uuid", str(first), str(second)],
         depth="chunk",
+        tags=None,
+        tags_match="any",
+        tag_groups=None,
     )
 
     assert result["count"] == 3
@@ -165,6 +192,9 @@ async def test_tool_expand_reports_a_trailing_invalid_memory_id() -> None:
         bank_id="test-reflect-expand-trailing-invalid",
         memory_ids=[str(memory_id), "bad"],
         depth="chunk",
+        tags=None,
+        tags_match="any",
+        tag_groups=None,
     )
 
     assert result["count"] == 2
@@ -173,6 +203,10 @@ async def test_tool_expand_reports_a_trailing_invalid_memory_id() -> None:
 
 
 @pytest.mark.asyncio
+# Seeds memories through a mocked connection, which a store-owned bank never reads — the
+# memories read routes to the store and finds nothing. The store-backed equivalent is
+# tests/test_reflect_expand_store_reads.py, which goes through a real retain.
+@pytest.mark.memory_backend_incompatible
 async def test_tool_expand_document_depth_reads_metadata_from_retain_params() -> None:
     """Document expansion must work after documents.metadata has been dropped."""
     bank_id = "test-reflect-expand-retain-params-metadata"
@@ -186,6 +220,9 @@ async def test_tool_expand_document_depth_reads_metadata_from_retain_params() ->
         bank_id=bank_id,
         memory_ids=[str(memory_id)],
         depth="document",
+        tags=None,
+        tags_match="any",
+        tag_groups=None,
     )
 
     assert result["count"] == 1
@@ -195,6 +232,10 @@ async def test_tool_expand_document_depth_reads_metadata_from_retain_params() ->
 
 
 @pytest.mark.asyncio
+# Seeds memories through a mocked connection, which a store-owned bank never reads — the
+# memories read routes to the store and finds nothing. The store-backed equivalent is
+# tests/test_reflect_expand_store_reads.py, which goes through a real retain.
+@pytest.mark.memory_backend_incompatible
 async def test_tool_expand_document_depth_without_chunk_reads_metadata_from_retain_params() -> None:
     """Direct document expansion follows the same metadata source contract."""
     bank_id = "test-reflect-expand-direct-retain-params-metadata"
@@ -207,6 +248,9 @@ async def test_tool_expand_document_depth_without_chunk_reads_metadata_from_reta
         bank_id=bank_id,
         memory_ids=[str(memory_id)],
         depth="document",
+        tags=None,
+        tags_match="any",
+        tag_groups=None,
     )
 
     assert result["count"] == 1
@@ -235,6 +279,20 @@ async def _unexpected_tool_call(*_args):
     raise AssertionError("unexpected tool callback")
 
 
+#: The limits a default deployment resolves to. They used to be constants inlined in
+#: ``_execute_tool``; they now travel from bank/env config (#4239), so the tests state
+#: them explicitly rather than relying on the call site to know them.
+_LIMITS = ReflectToolTokenLimits(
+    recall_max_tokens=2048,
+    recall_chunk_max_tokens=1000,
+    observations_max_tokens=5000,
+    mental_models_read_max_tokens=6000,
+)
+
+#: The ceiling a call gets with the context budget wide open — the fixed cap.
+_CEILING = _resolve_tool_arg_ceiling(None, 1)
+
+
 @pytest.mark.asyncio
 async def test_execute_tool_treats_string_none_max_tokens_as_default() -> None:
     """Some providers emit JSON null as the string "None" in tool calls."""
@@ -249,9 +307,12 @@ async def test_execute_tool_treats_string_none_max_tokens_as_default() -> None:
         "search_observations",
         {"query": "deployment failures", "max_tokens": "None"},
         _unexpected_tool_call,
+        _unexpected_tool_call,  # read_mental_models
         search_observations,
         _unexpected_tool_call,
         _unexpected_tool_call,
+        _LIMITS,
+        _CEILING,
     )
 
     assert result == {"observations": []}
@@ -266,9 +327,12 @@ async def test_execute_tool_returns_error_for_invalid_integer_limit(bad_limit) -
         "search_observations",
         {"query": "deployment failures", "max_tokens": bad_limit},
         _unexpected_tool_call,
+        _unexpected_tool_call,  # read_mental_models
         _unexpected_tool_call,
         _unexpected_tool_call,
         _unexpected_tool_call,
+        _LIMITS,
+        _CEILING,
     )
 
     assert result == {"error": "max_tokens must be an integer or null-like value"}
@@ -288,9 +352,12 @@ async def test_execute_tool_preserves_search_mental_models_max_results_values() 
         "search_mental_models",
         {"query": "deployment failures", "max_results": -1},
         search_mental_models,
+        _unexpected_tool_call,  # read_mental_models
         _unexpected_tool_call,
         _unexpected_tool_call,
         _unexpected_tool_call,
+        _LIMITS,
+        _CEILING,
     )
 
     assert result == {"mental_models": []}
@@ -319,49 +386,67 @@ async def test_execute_tool_preserves_falsey_values_as_default_sentinel() -> Non
         "search_mental_models",
         {"query": "deployment failures", "max_results": 0},
         search_mental_models,
+        _unexpected_tool_call,  # read_mental_models
         search_observations,
         recall,
         _unexpected_tool_call,
+        _LIMITS,
+        _CEILING,
     )
     await _execute_tool(
         "search_observations",
         {"query": "deployment failures", "max_tokens": 0},
         search_mental_models,
+        _unexpected_tool_call,  # read_mental_models
         search_observations,
         recall,
         _unexpected_tool_call,
+        _LIMITS,
+        _CEILING,
     )
     await _execute_tool(
         "recall",
         {"query": "deployment failures", "max_tokens": 0, "max_chunk_tokens": 0},
         search_mental_models,
+        _unexpected_tool_call,  # read_mental_models
         search_observations,
         recall,
         _unexpected_tool_call,
+        _LIMITS,
+        _CEILING,
     )
     await _execute_tool(
         "search_observations",
         {"query": "deployment failures", "max_tokens": False},
         search_mental_models,
+        _unexpected_tool_call,  # read_mental_models
         search_observations,
         recall,
         _unexpected_tool_call,
+        _LIMITS,
+        _CEILING,
     )
     await _execute_tool(
         "search_observations",
         {"query": "deployment failures", "max_tokens": []},
         search_mental_models,
+        _unexpected_tool_call,  # read_mental_models
         search_observations,
         recall,
         _unexpected_tool_call,
+        _LIMITS,
+        _CEILING,
     )
     await _execute_tool(
         "search_observations",
         {"query": "deployment failures", "max_tokens": {}},
         search_mental_models,
+        _unexpected_tool_call,  # read_mental_models
         search_observations,
         recall,
         _unexpected_tool_call,
+        _LIMITS,
+        _CEILING,
     )
 
     assert captured == {
@@ -387,9 +472,12 @@ async def test_execute_tool_treats_null_like_recall_limits_as_defaults() -> None
         "recall",
         {"query": "incident notes", "max_tokens": "null", "max_chunk_tokens": ""},
         _unexpected_tool_call,
+        _unexpected_tool_call,  # read_mental_models
         _unexpected_tool_call,
         recall,
         _unexpected_tool_call,
+        _LIMITS,
+        _CEILING,
     )
 
     assert result == {"memories": []}
@@ -402,6 +490,8 @@ def test_summarize_input_never_raises_for_invalid_tool_limit_strings() -> None:
         _summarize_input(
             "search_observations",
             {"query": "deployment failures", "max_tokens": "None"},
+            _LIMITS,
+            _CEILING,
         )
         == "(query='deployment failures', max_tokens=5000)"
     )
@@ -410,6 +500,8 @@ def test_summarize_input_never_raises_for_invalid_tool_limit_strings() -> None:
         _summarize_input(
             "recall",
             {"query": "deployment failures", "max_tokens": "bogus", "max_chunk_tokens": "null"},
+            _LIMITS,
+            _CEILING,
         )
         == "(query='deployment failures', max_tokens=invalid:'bogus', max_chunk_tokens=1000)"
     )
@@ -418,6 +510,8 @@ def test_summarize_input_never_raises_for_invalid_tool_limit_strings() -> None:
         _summarize_input(
             "search_observations",
             {"query": "deployment failures", "max_tokens": float("inf")},
+            _LIMITS,
+            _CEILING,
         )
         == "(query='deployment failures', max_tokens=invalid:inf)"
     )
@@ -426,6 +520,220 @@ def test_summarize_input_never_raises_for_invalid_tool_limit_strings() -> None:
         _summarize_input(
             "search_observations",
             {"query": None, "max_tokens": "None"},
+            _LIMITS,
+            _CEILING,
         )
         == "(query='', max_tokens=5000)"
     )
+
+
+# ---------------------------------------------------------------------------
+# Token-limit resolution on the agent path (#4239)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_defaults_come_from_configured_limits() -> None:
+    """A bank/env-configured recall budget must reach the agent's recall tool.
+
+    The regression: ``_execute_tool`` parsed the token arguments with constants
+    (2048 / 1000 / 5000) and passed them positionally, so the closure defaults bound
+    from ``recall_max_tokens`` / ``recall_chunks_max_tokens`` -- and the per-mental-model
+    ``trigger.recall_max_tokens`` override -- were never reached. Configuring them
+    changed nothing on any reflect.
+    """
+    limits = ReflectToolTokenLimits(
+        recall_max_tokens=6000,
+        recall_chunk_max_tokens=2500,
+        observations_max_tokens=7000,
+        mental_models_read_max_tokens=6000,
+    )
+    captured: dict[str, object] = {}
+
+    async def recall(query: str, max_tokens: int, max_chunk_tokens: int) -> dict[str, object]:
+        captured["recall_max_tokens"] = max_tokens
+        captured["recall_max_chunk_tokens"] = max_chunk_tokens
+        return {"memories": []}
+
+    async def search_observations(query: str, max_tokens: int) -> dict[str, object]:
+        captured["observation_max_tokens"] = max_tokens
+        return {"observations": []}
+
+    await _execute_tool(
+        "recall",
+        {"query": "incident notes"},
+        _unexpected_tool_call,
+        _unexpected_tool_call,  # read_mental_models
+        search_observations,
+        recall,
+        _unexpected_tool_call,
+        limits,
+        _CEILING,
+    )
+    await _execute_tool(
+        "search_observations",
+        {"query": "incident notes"},
+        _unexpected_tool_call,
+        _unexpected_tool_call,  # read_mental_models
+        search_observations,
+        recall,
+        _unexpected_tool_call,
+        limits,
+        _CEILING,
+    )
+
+    assert captured == {
+        "recall_max_tokens": 6000,
+        "recall_max_chunk_tokens": 2500,
+        "observation_max_tokens": 7000,
+    }
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_caps_model_requested_token_arguments() -> None:
+    """The ceiling bounds what the model asks for, mirroring the existing floor.
+
+    The tool schemas tell the model to "use higher values for broader searches" and
+    nothing bounded the ask, so one call could pull in more than the whole reflect
+    context budget.
+    """
+    limits = ReflectToolTokenLimits(
+        recall_max_tokens=2048,
+        recall_chunk_max_tokens=1000,
+        observations_max_tokens=5000,
+        mental_models_read_max_tokens=6000,
+    )
+    captured: dict[str, object] = {}
+
+    async def recall(query: str, max_tokens: int, max_chunk_tokens: int) -> dict[str, object]:
+        captured["max_tokens"] = max_tokens
+        captured["max_chunk_tokens"] = max_chunk_tokens
+        return {"memories": []}
+
+    await _execute_tool(
+        "recall",
+        {"query": "everything", "max_tokens": 200000, "max_chunk_tokens": 50000},
+        _unexpected_tool_call,
+        _unexpected_tool_call,  # read_mental_models
+        _unexpected_tool_call,
+        recall,
+        _unexpected_tool_call,
+        limits,
+        _CEILING,
+    )
+
+    assert captured == {"max_tokens": _CEILING, "max_chunk_tokens": _CEILING}
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_ceiling_never_overrides_the_floor() -> None:
+    """A ceiling squeezed below the floor still yields a usable request."""
+    limits = ReflectToolTokenLimits(
+        recall_max_tokens=2048,
+        recall_chunk_max_tokens=1000,
+        observations_max_tokens=5000,
+        mental_models_read_max_tokens=6000,
+    )
+    captured: dict[str, object] = {}
+
+    async def search_observations(query: str, max_tokens: int) -> dict[str, object]:
+        captured["max_tokens"] = max_tokens
+        return {"observations": []}
+
+    await _execute_tool(
+        "search_observations",
+        {"query": "everything", "max_tokens": 50000},
+        _unexpected_tool_call,
+        _unexpected_tool_call,  # read_mental_models
+        search_observations,
+        _unexpected_tool_call,
+        _unexpected_tool_call,
+        limits,
+        200,  # remaining context budget nearly exhausted
+    )
+
+    assert captured == {"max_tokens": 1000}
+
+
+def test_configured_default_above_the_ceiling_is_honoured() -> None:
+    """The ceiling caps the model, not the operator.
+
+    A deployment that deliberately sets ``recall_max_tokens`` above the fixed cap gets
+    it; the cap exists to stop the *model* reaching for a broader search than the
+    context budget can hold.
+    """
+    limits = ReflectToolTokenLimits(
+        recall_max_tokens=40000,
+        recall_chunk_max_tokens=1000,
+        observations_max_tokens=5000,
+        mental_models_read_max_tokens=6000,
+    )
+    assert (
+        _summarize_input("recall", {"query": "q"}, limits, _CEILING)
+        == "(query='q', max_tokens=40000, max_chunk_tokens=1000)"
+    )
+
+
+@pytest.mark.parametrize(
+    "remaining,calls,expected",
+    [
+        (None, 3, 16000),  # no budget known -> the fixed cap only
+        (90000, 1, 16000),  # plenty left -> the fixed cap still binds
+        (30000, 3, 10000),  # shared across the batch in flight
+        (12000, 5, 2400),  # tight budget tightens every call
+        (900, 2, 1000),  # never below the floor
+        (-5000, 2, 1000),  # already over budget -> floor, not a negative ask
+    ],
+)
+def test_ceiling_shares_the_remaining_context_budget(remaining, calls, expected) -> None:
+    """A single iteration's parallel calls must not be able to ask for more than fits.
+
+    The loop checks the accumulated context only between iterations, so before this
+    an iteration could overshoot by its whole combined payload and force the slow
+    split-synthesis path.
+    """
+    assert _resolve_tool_arg_ceiling(remaining, calls) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_ids", [True, None, 3])
+async def test_expand_with_non_list_memory_ids_is_a_tool_error(bad_ids) -> None:
+    """A non-list memory_ids is a tool error the model can retry, not a failed reflect (#5953)."""
+    args = {"memory_ids": bad_ids, "depth": "chunk"}
+    result = await _execute_tool(
+        "expand",
+        args,
+        _unexpected_tool_call,
+        _unexpected_tool_call,  # read_mental_models
+        _unexpected_tool_call,
+        _unexpected_tool_call,
+        _unexpected_tool_call,
+        _LIMITS,
+        _CEILING,
+    )
+
+    assert result == {"error": "expand requires memory_ids"}
+    assert _summarize_input("expand", args, _LIMITS, _CEILING) == "(memory_ids=[0 ids], depth=chunk)"
+
+
+@pytest.mark.asyncio
+async def test_expand_with_a_bare_string_memory_id_expands_that_id() -> None:
+    captured: dict[str, object] = {}
+
+    async def expand(memory_ids: list[str], depth: str) -> dict[str, object]:
+        captured["memory_ids"] = memory_ids
+        return {"results": []}
+
+    await _execute_tool(
+        "expand",
+        {"memory_ids": "mem-1"},
+        _unexpected_tool_call,
+        _unexpected_tool_call,  # read_mental_models
+        _unexpected_tool_call,
+        _unexpected_tool_call,
+        expand,
+        _LIMITS,
+        _CEILING,
+    )
+
+    assert captured == {"memory_ids": ["mem-1"]}

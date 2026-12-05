@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from hindsight_api.engine.providers.openai_compatible_headers import OPENAI_COMPATIBLE_USER_AGENT
 from hindsight_api.extensions import FileConvertResult, OperationValidatorExtension, ValidationResult
 from hindsight_api.extensions.operation_validator import (
     RecallContext,
@@ -205,6 +206,85 @@ async def test_file_retain_multiple_files(memory_no_llm_verify, sample_txt_conte
         result = response.json()
         assert "operation_ids" in result
         assert len(result["operation_ids"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_file_retain_batch_generates_unique_storage_keys(memory_no_llm_verify, sample_txt_content):
+    """Regression (#3226): every file in a batch must get its own storage key.
+
+    The key used to be ``banks/<bank>/files/<document_id>/<filename>`` — derived
+    entirely from the (user-controllable) document_id and filename. Two files in
+    one batch sharing both collided on the same key; the PostgreSQL backend's
+    ``ON CONFLICT DO UPDATE`` overwrote the loser's bytes, and delete-on-conversion
+    of the first task left the sibling task retrieving a missing key ("File not
+    found") and failing on every retry. Uploading three same-named files under a
+    shared document_id must now yield three distinct keys, all still resolving
+    under ``banks/<bank>/files/``.
+    """
+    from hindsight_api.models import RequestContext
+    from hindsight_api.schema_context import get_current_schema
+
+    bank_id = "test_file_unique_key_bank"
+    context = RequestContext(internal=True)
+    await memory_no_llm_verify.ensure_bank_profile(bank_id, request_context=context)
+
+    class MockFile:
+        def __init__(self, content, filename, content_type):
+            self.content = content
+            self.filename = filename
+            self.content_type = content_type
+
+        async def read(self):
+            return self.content
+
+    # Three files that would have collided under the old scheme: identical
+    # document_id and identical filename, distinct content.
+    file_items = [
+        {
+            "file": MockFile(f"content number {i}".encode(), "same_name.txt", "text/plain"),
+            "document_id": "shared_doc_id",
+            "context": None,
+            "metadata": {},
+            "tags": [],
+            "timestamp": None,
+            "parser": ["markitdown"],
+        }
+        for i in range(3)
+    ]
+
+    result = await memory_no_llm_verify.submit_async_file_retain(
+        bank_id=bank_id,
+        file_items=file_items,
+        document_tags=None,
+        request_context=context,
+    )
+
+    operation_ids = result["operation_ids"]
+    assert len(operation_ids) == 3
+
+    pool = await memory_no_llm_verify._get_pool()
+    schema = get_current_schema()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"""
+            SELECT status, task_payload->>'storage_key' AS storage_key
+            FROM {schema}.async_operations
+            WHERE operation_id = ANY($1::uuid[])
+            """,
+            operation_ids,
+        )
+
+    storage_keys = [row["storage_key"] for row in rows]
+    assert len(storage_keys) == 3
+    # The core regression: keys are unique, so no file clobbers another's bytes.
+    assert len(set(storage_keys)) == 3, f"storage keys collided: {storage_keys}"
+    for key in storage_keys:
+        from hindsight_api.engine.storage import bank_storage_prefix
+
+        assert key.startswith(f"{bank_storage_prefix(bank_id)}files/")
+    # No file was left stranded: every conversion retrieved its own bytes.
+    for row in rows:
+        assert row["status"] == "completed", f"operation not completed: {row['status']}"
 
 
 @pytest.mark.asyncio
@@ -416,7 +496,11 @@ def test_markitdown_converter_does_not_enable_ocr_by_default(monkeypatch):
 
     monkeypatch.setattr(markitdown, "MarkItDown", FakeMarkItDown)
 
-    MarkitdownParser()
+    parser = MarkitdownParser()
+    # markitdown is imported and MarkItDown built on first use, not at construction,
+    # to keep bs4/lxml off the startup path (#4031).
+    assert calls == []
+    parser._get_markitdown()
 
     assert calls == [{}]
 
@@ -465,27 +549,30 @@ def test_markitdown_converter_can_enable_ocr(monkeypatch):
     monkeypatch.setattr(markitdown, "MarkItDown", FakeMarkItDown)
     monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
 
-    MarkitdownParser(
+    parser = MarkitdownParser(
         ocr_enabled=True,
         ocr_api_key="parser-key",
         ocr_base_url="https://vision.example/v1",
         ocr_model="vision-model",
     )
+    # The OpenAI client is built with MarkItDown on first use, not at construction (#4031).
+    assert openai_calls == []
+    parser._get_markitdown()
 
     assert openai_calls == [
         {
             "api_key": "parser-key",
             "base_url": "https://vision.example/v1",
+            "default_headers": {"User-Agent": OPENAI_COMPATIBLE_USER_AGENT},
         }
     ]
-    assert "default_headers" not in openai_calls[0]
     assert markitdown_calls[0]["llm_client"].__class__ is FakeOpenAI
     assert markitdown_calls[0]["llm_model"] == "vision-model"
     assert markitdown_calls[0]["llm_prompt"] == DEFAULT_FILE_PARSER_MARKITDOWN_OCR_PROMPT
 
 
 def test_markitdown_converter_passes_default_headers_when_configured(monkeypatch):
-    """Custom OCR headers should be forwarded to the OpenAI client only when set."""
+    """Custom OCR headers are forwarded to the OpenAI client alongside the hindsight User-Agent."""
     import markitdown
     import openai
 
@@ -506,19 +593,20 @@ def test_markitdown_converter_passes_default_headers_when_configured(monkeypatch
     monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
 
     headers = {"X-Component-Id": "hindsight-ocr", "X-Request-Source": "markitdown"}
-    MarkitdownParser(
+    parser = MarkitdownParser(
         ocr_enabled=True,
         ocr_api_key="parser-key",
         ocr_base_url="https://vision.example/v1",
         ocr_model="vision-model",
         ocr_default_headers=headers,
     )
+    parser._get_markitdown()
 
     assert openai_calls == [
         {
             "api_key": "parser-key",
             "base_url": "https://vision.example/v1",
-            "default_headers": headers,
+            "default_headers": {**headers, "User-Agent": OPENAI_COMPATIBLE_USER_AGENT},
         }
     ]
 
@@ -558,6 +646,7 @@ def test_markitdown_converter_requires_base_url_when_ocr_enabled(monkeypatch):
 def test_markitdown_converter_reports_missing_openai_when_ocr_enabled(monkeypatch):
     """Missing OpenAI SDK should not be reported as missing MarkItDown."""
     import builtins
+
     import markitdown
 
     from hindsight_api.engine.parsers import MarkitdownParser
@@ -576,13 +665,16 @@ def test_markitdown_converter_reports_missing_openai_when_ocr_enabled(monkeypatc
     monkeypatch.setattr(markitdown, "MarkItDown", FakeMarkItDown)
     monkeypatch.setattr(builtins, "__import__", fake_import)
 
+    # Construction validates the settings but does not import the SDK, so the
+    # missing-package error surfaces on first use.
+    parser = MarkitdownParser(
+        ocr_enabled=True,
+        ocr_api_key="parser-key",
+        ocr_base_url="https://vision.example/v1",
+        ocr_model="vision-model",
+    )
     with pytest.raises(RuntimeError, match="openai package is required"):
-        MarkitdownParser(
-            ocr_enabled=True,
-            ocr_api_key="parser-key",
-            ocr_base_url="https://vision.example/v1",
-            ocr_model="vision-model",
-        )
+        parser._get_markitdown()
 
 
 @pytest.mark.asyncio
@@ -608,6 +700,7 @@ async def test_converter_registry():
 
 
 @pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
 async def test_file_conversion_creates_separate_retain_operation(memory_no_llm_verify, sample_txt_content):
     """Test that file conversion and retain are two separate async operations.
 
@@ -624,7 +717,7 @@ async def test_file_conversion_creates_separate_retain_operation(memory_no_llm_v
     bank_id = "test_file_two_phase_bank"
 
     context = RequestContext(internal=True)
-    await memory_no_llm_verify.get_bank_profile(bank_id, request_context=context)
+    await memory_no_llm_verify.ensure_bank_profile(bank_id, request_context=context)
 
     class MockFile:
         def __init__(self, content, filename, content_type):
@@ -665,7 +758,7 @@ async def test_file_conversion_creates_separate_retain_operation(memory_no_llm_v
     await asyncio.sleep(0.1)
 
     pool = await memory_no_llm_verify._get_pool()
-    from hindsight_api.engine.memory_engine import get_current_schema
+    from hindsight_api.schema_context import get_current_schema
 
     schema = get_current_schema()
 
@@ -726,7 +819,7 @@ async def test_list_operations_surfaces_file_document_id_and_filename(memory_no_
 
     bank_id = "test_file_op_fields_bank"
     context = RequestContext(internal=True)
-    await memory_no_llm_verify.get_bank_profile(bank_id, request_context=context)
+    await memory_no_llm_verify.ensure_bank_profile(bank_id, request_context=context)
 
     class MockFile:
         def __init__(self, content, filename, content_type):
@@ -765,6 +858,15 @@ async def test_list_operations_surfaces_file_document_id_and_filename(memory_no_
     assert file_ops[0]["document_id"] == "doc_op_fields"
     assert file_ops[0]["filename"] == "report.txt"
 
+    # The retain the conversion queues carries the same pair, so the control
+    # plane can show that retain's status (e.g. failed extraction) on the
+    # upload row once the conversion itself has completed (#5310).
+    result = await memory_no_llm_verify.list_operations(bank_id, task_type="retain", request_context=context)
+    retain_ops = [op for op in result["operations"] if op["task_type"] == "retain"]
+    assert len(retain_ops) == 1
+    assert retain_ops[0]["document_id"] == "doc_op_fields"
+    assert retain_ops[0]["filename"] == "report.txt"
+
 
 @pytest.mark.asyncio
 async def test_async_file_retain_serializes_datetime_timestamp(memory_no_llm_verify, sample_txt_content):
@@ -776,7 +878,7 @@ async def test_async_file_retain_serializes_datetime_timestamp(memory_no_llm_ver
     timestamp = datetime(2024, 1, 15, 10, 30, tzinfo=timezone.utc)
 
     context = RequestContext(internal=True)
-    await memory_no_llm_verify.get_bank_profile(bank_id, request_context=context)
+    await memory_no_llm_verify.ensure_bank_profile(bank_id, request_context=context)
 
     class MockFile:
         def __init__(self, content, filename, content_type):
@@ -820,7 +922,7 @@ async def test_async_file_retain_serializes_datetime_timestamp(memory_no_llm_ver
 
     operation_id = result["operation_ids"][0]
     pool = await memory_no_llm_verify._get_pool()
-    from hindsight_api.engine.memory_engine import get_current_schema
+    from hindsight_api.schema_context import get_current_schema
 
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -891,7 +993,7 @@ async def test_file_retain_maps_timestamp_to_event_date(memory_no_llm_verify, sa
 
         async def run_case(label: str, timestamp_value) -> dict:
             bank_id = f"test_file_event_date_{label}_{datetime.now(timezone.utc).timestamp()}"
-            await memory.get_bank_profile(bank_id, request_context=context)
+            await memory.ensure_bank_profile(bank_id, request_context=context)
 
             captured.clear()
             await memory.submit_async_file_retain(
@@ -986,7 +1088,7 @@ async def test_file_retain_forwards_all_content_fields(memory_no_llm_verify, sam
     try:
         request_context = RequestContext(internal=True)
         bank_id = f"test_file_all_fields_{datetime.now(timezone.utc).timestamp()}"
-        await memory.get_bank_profile(bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
 
         await memory.submit_async_file_retain(
             bank_id=bank_id,
@@ -1055,7 +1157,7 @@ async def test_file_conversion_failure_sets_status_to_failed(memory_no_llm_verif
 
     # Create bank
     context = RequestContext(internal=True)
-    await memory_no_llm_verify.get_bank_profile(bank_id, request_context=context)
+    await memory_no_llm_verify.ensure_bank_profile(bank_id, request_context=context)
 
     # Create mock file
     class MockFile:
@@ -1100,7 +1202,7 @@ async def test_file_conversion_failure_sets_status_to_failed(memory_no_llm_verif
 
     # Check operation status - should be 'failed' not 'completed'
     pool = await memory_no_llm_verify._get_pool()
-    from hindsight_api.engine.memory_engine import get_current_schema
+    from hindsight_api.schema_context import get_current_schema
 
     async with pool.acquire() as conn:
         operation = await conn.fetchrow(
@@ -1155,7 +1257,7 @@ async def test_on_file_convert_complete_hook_called(memory_no_llm_verify, sample
     memory_no_llm_verify._operation_validator = validator
 
     context = RequestContext(internal=True, api_key_id="test-key-id", tenant_id="test-tenant")
-    await memory_no_llm_verify.get_bank_profile(bank_id, request_context=context)
+    await memory_no_llm_verify.ensure_bank_profile(bank_id, request_context=context)
 
     class MockFile:
         def __init__(self, content, filename, content_type):
@@ -1214,7 +1316,7 @@ async def test_on_file_convert_complete_hook_called_for_each_file(memory_no_llm_
     memory_no_llm_verify._operation_validator = validator
 
     context = RequestContext(internal=True)
-    await memory_no_llm_verify.get_bank_profile(bank_id, request_context=context)
+    await memory_no_llm_verify.ensure_bank_profile(bank_id, request_context=context)
 
     class MockFile:
         def __init__(self, content, filename, content_type):
@@ -1288,7 +1390,7 @@ async def test_on_file_convert_complete_hook_not_called_on_conversion_failure(me
     memory_no_llm_verify._parser_registry.register(FailingParser())
 
     context = RequestContext(internal=True)
-    await memory_no_llm_verify.get_bank_profile(bank_id, request_context=context)
+    await memory_no_llm_verify.ensure_bank_profile(bank_id, request_context=context)
 
     class MockFile:
         def __init__(self, content, filename, content_type):

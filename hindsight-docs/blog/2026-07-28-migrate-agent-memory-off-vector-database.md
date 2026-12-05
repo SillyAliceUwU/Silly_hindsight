@@ -3,7 +3,7 @@ title: "How to Move Your Agent's Memory Off a Vector Database"
 authors: [benfrank241]
 slug: "2026/07/28/migrate-agent-memory-off-vector-database"
 date: 2026-07-28T12:00
-tags: [hindsight, agent-memory, vector-database, migration, pinecone, chroma]
+tags: [hindsight, agent-memory, vector-database, migration, pinecone, chroma, tutorial]
 description: "A practical guide to migrating agent memory off a vector database like Pinecone or Chroma to Hindsight: what to export, how to map it, and what you gain."
 image: /img/blog/migrate-agent-memory-vector-database.png
 hide_table_of_contents: true
@@ -13,7 +13,7 @@ hide_table_of_contents: true
 
 If you built agent memory the way most tutorials tell you to, it lives in a vector database. You embed each message, upsert it into Pinecone or Chroma with some metadata, and query by cosine similarity at runtime. It works, until it doesn't: the same person shows up under three slightly different names, last month's decision ranks the same as today's, and duplicate facts pile up because nothing ever reconciles them. We [made the case](/blog/2026/05/12/case-against-external-vector-dbs-agent-memory) that a vector database is the wrong default for agent memory in the first place. This post is the other half: if you already have one, how do you get out?
 
-The short version is that you do not migrate vectors. You migrate the text, and let [Hindsight](https://vectorize.io/hindsight) rebuild everything else.
+The short version is that you do not migrate vectors. You migrate the text, and let [Hindsight](https://hindsight.ai) rebuild everything else.
 
 <!-- truncate -->
 
@@ -26,13 +26,13 @@ The short version is that you do not migrate vectors. You migrate the text, and 
 
 ## Step 1: stand up Hindsight
 
-You need a running Hindsight before you move anything. The fastest path is [Hindsight Cloud](https://ui.hindsight.vectorize.io/signup): sign up, grab an API key, nothing to host.
+You need a running Hindsight before you move anything. The fastest path is [Hindsight Cloud](https://ui.hindsight.ai): sign up, grab an API key, nothing to host.
 
 ```python
 from hindsight_client import Hindsight
 
 # Cloud
-client = Hindsight(base_url="https://api.hindsight.vectorize.io", api_key="hsk_...")
+client = Hindsight(base_url="https://api.hindsight.ai", api_key="hsk_...")
 
 # or self-hosted
 # client = Hindsight(base_url="http://localhost:8888")
@@ -45,7 +45,7 @@ docker run -it --pull always --name hindsight --restart unless-stopped \
   -p 8888:8888 -p 9999:9999 \
   -e HINDSIGHT_API_LLM_API_KEY=$OPENAI_API_KEY \
   -v hindsight-data:/home/hindsight/.pg0 \
-  ghcr.io/vectorize-io/hindsight:latest
+  images.hindsight.ai/hindsight:latest
 ```
 
 ## Step 2: rethink the unit you are moving

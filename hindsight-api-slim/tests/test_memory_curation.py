@@ -8,6 +8,7 @@ associations), edit, the guards, listing, and recall exclusion.
 
 import json
 import uuid
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -16,9 +17,24 @@ from hindsight_api import RequestContext
 from hindsight_api.engine.memory_engine import MemoryEngine
 from hindsight_api.engine.retain import embedding_processing
 
+# This module seeds every case with `_insert_memory`, an INSERT into `memory_units` (plus `memory_links` / `unit_entities`). A MEMORIES extension owns those rows in its own store and leaves the Postgres
+# table empty, so the seed lands nowhere the code under test can see it: the failing cases find
+# nothing, and the ones that still pass do so vacuously (an assertion that a result set is EMPTY
+# holds trivially when nothing was ever seeded). Deselected when the suite runs against an
+# alternative store; unchanged, and still required, on Postgres.
+pytestmark = pytest.mark.memory_backend_incompatible
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+# Most of this module seeds its fixtures by INSERTing memory_units / memory_links /
+# entities directly with the helpers below, then asserts on those rows (including the
+# embedding and search_vector columns). Those classes and tests carry
+# ``memory_backend_incompatible``; the handful that go through the engine end to end
+# — test_not_found_returns_none, test_recall_excludes_invalidated — deliberately do not.
 
 
 async def _insert_memory(
@@ -185,12 +201,11 @@ async def _entity_ids_for(conn, unit_id: uuid.UUID) -> list[uuid.UUID]:
     return [r["entity_id"] for r in rows]
 
 
-async def _obs_ids(conn, bank_id: str) -> list[str]:
-    rows = await conn.fetch(
-        "SELECT id FROM memory_units WHERE bank_id = $1 AND fact_type = 'observation'",
-        bank_id,
+async def _obs_ids(memory: MemoryEngine, bank_id: str, request_context: RequestContext) -> list[str]:
+    listing = await memory.list_memory_units(
+        bank_id, fact_type="observation", limit=1000, request_context=request_context
     )
-    return [str(r["id"]) for r in rows]
+    return [item["id"] for item in listing["items"]]
 
 
 async def _consolidated_at(conn, mem_id: uuid.UUID):
@@ -198,7 +213,7 @@ async def _consolidated_at(conn, mem_id: uuid.UUID):
 
 
 async def _ensure_bank(memory: MemoryEngine, bank_id: str, request_context: RequestContext) -> None:
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
 
 # ---------------------------------------------------------------------------
@@ -207,6 +222,8 @@ async def _ensure_bank(memory: MemoryEngine, bank_id: str, request_context: Requ
 
 
 class TestInvalidate:
+    pytestmark = pytest.mark.memory_backend_incompatible
+
     @pytest.mark.asyncio
     async def test_invalidate_moves_to_archive_and_prunes(self, memory: MemoryEngine, request_context: RequestContext):
         bank_id = f"test-curation-inv-{uuid.uuid4().hex[:8]}"
@@ -250,7 +267,7 @@ class TestInvalidate:
                 "archive is cold storage with no index; the schema drops search_vector (#2503)"
             )
             assert await _link_count(conn, m1) == 0, "links cascade-pruned on move"
-            assert str(obs_id) not in await _obs_ids(conn, bank_id), "derived observation removed"
+            assert str(obs_id) not in await _obs_ids(memory, bank_id, request_context), "derived observation removed"
             assert await _consolidated_at(conn, m2) is None, "surviving source reset for re-consolidation"
 
         await memory.delete_bank(bank_id, request_context=request_context)
@@ -334,6 +351,8 @@ class TestInvalidate:
 
 
 class TestEdit:
+    pytestmark = pytest.mark.memory_backend_incompatible
+
     @pytest.mark.asyncio
     async def test_edit_changes_text_and_rederives(self, memory: MemoryEngine, request_context: RequestContext):
         bank_id = f"test-curation-edit-{uuid.uuid4().hex[:8]}"
@@ -385,7 +404,7 @@ class TestEdit:
             assert row["consolidated_at"] is None, "edited memory re-consolidates"
             assert "'assist'" not in row["search_vector"], "old text must not stay in native FTS search_vector"
             assert "'user'" in row["search_vector"], "new text must refresh native FTS search_vector"
-            assert str(obs_id) not in await _obs_ids(conn, bank_id), "stale observation re-derived"
+            assert str(obs_id) not in await _obs_ids(memory, bank_id, request_context), "stale observation re-derived"
             queued_ids = await conn.fetch("SELECT unit_id FROM graph_maintenance_queue WHERE bank_id = $1", bank_id)
             assert {row["unit_id"] for row in queued_ids} == {m1, m2}, "edited memory and incoming victim both queued"
 
@@ -431,6 +450,122 @@ class TestEdit:
         await memory.delete_bank(bank_id, request_context=request_context)
 
     @pytest.mark.asyncio
+    async def test_clearing_occurred_start_clears_stale_event_date(
+        self, memory: MemoryEngine, request_context: RequestContext
+    ):
+        """Clearing occurred_start must not leave the legacy event_date on the old occurrence.
+
+        `event_date` drives temporal-link regeneration and the date the curation UI shows, so a
+        cleared occurrence that keeps its old event_date silently keeps both. Retain derives the
+        column as `occurred_start or mentioned_at` (memories/pg/writes.py), and an explicit clear
+        follows the same rule.
+        """
+        bank_id = f"test-curation-cleardate-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(memory, bank_id, request_context)
+
+        pool = await memory._get_pool()
+        async with pool.acquire() as conn:
+            m1 = await _insert_memory(conn, memory, bank_id, "The user visited Paris.")
+            m2 = await _insert_memory(conn, memory, bank_id, "The user visited Rome.")
+            # Seeded with raw SQL because no public API sets these columns independently:
+            # the pre-edit state under test is a memory as retain leaves it — an occurrence
+            # plus the mention that carried it, with the legacy event_date on the occurrence.
+            # m2 has no mention at all (what retain writes for timestamp 'unset').
+            await conn.execute(
+                "UPDATE memory_units SET occurred_start = $2, occurred_end = $3, "
+                "mentioned_at = $4, event_date = $2 WHERE id = $1",
+                m1,
+                datetime(2023, 6, 1, tzinfo=UTC),
+                datetime(2023, 6, 30, tzinfo=UTC),
+                datetime(2024, 1, 15, tzinfo=UTC),
+            )
+            await conn.execute(
+                "UPDATE memory_units SET occurred_start = $2, mentioned_at = NULL, event_date = $2 WHERE id = $1",
+                m2,
+                datetime(2023, 6, 1, tzinfo=UTC),
+            )
+
+        with (
+            patch.object(memory, "submit_async_consolidation", new=AsyncMock()),
+            patch.object(memory, "submit_async_graph_maintenance", new=AsyncMock()),
+        ):
+            result = await memory.update_memory_unit(
+                bank_id,
+                str(m1),
+                occurred_start="",
+                occurred_end="",
+                request_context=request_context,
+            )
+            cleared_no_mention = await memory.update_memory_unit(
+                bank_id, str(m2), occurred_start="", request_context=request_context
+            )
+            # A text-only edit must leave the legacy date alone: it is not an occurrence edit.
+            text_only = await memory.update_memory_unit(
+                bank_id, str(m2), text="The user visited Rome twice.", request_context=request_context
+            )
+
+        # `date` is the legacy event_date as the API exposes it.
+        assert result["occurred_start"] is None and result["occurred_end"] is None
+        assert result["date"] == result["mentioned_at"], (
+            "clearing the occurrence must fall back to mentioned_at, not keep the old occurrence"
+        )
+
+        assert cleared_no_mention["occurred_start"] is None
+        assert cleared_no_mention["date"] == "", "no mention to fall back to: the legacy date clears too"
+        assert text_only["date"] == "", "a text-only edit leaves the cleared legacy date alone"
+        assert text_only["text"] == "The user visited Rome twice."
+
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+    @pytest.mark.asyncio
+    async def test_edit_mentioned_at(self, memory: MemoryEngine, request_context: RequestContext):
+        """mentioned_at is editable like the occurred dates, and the legacy event_date follows it
+        whenever it is the fallback (no occurrence) — retain's `occurred_start or mentioned_at`."""
+        bank_id = f"test-curation-mention-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(memory, bank_id, request_context)
+
+        pool = await memory._get_pool()
+        async with pool.acquire() as conn:
+            no_occ = await _insert_memory(conn, memory, bank_id, "The user likes tea.")
+            with_occ = await _insert_memory(conn, memory, bank_id, "The user visited Rome.")
+            # Raw SQL because no public API sets an occurrence and a mention independently;
+            # the state under test is a memory as retain leaves it, occurrence plus mention.
+            await conn.execute(
+                "UPDATE memory_units SET occurred_start = $2, mentioned_at = $3, event_date = $2 WHERE id = $1",
+                with_occ,
+                datetime(2023, 6, 1, tzinfo=UTC),
+                datetime(2024, 1, 15, tzinfo=UTC),
+            )
+
+        with (
+            patch.object(memory, "submit_async_consolidation", new=AsyncMock()),
+            patch.object(memory, "submit_async_graph_maintenance", new=AsyncMock()),
+        ):
+            moved = await memory.update_memory_unit(
+                bank_id, str(no_occ), mentioned_at="2022-03-04T10:00:00", request_context=request_context
+            )
+            kept_occ = await memory.update_memory_unit(
+                bank_id, str(with_occ), mentioned_at="2025-02-02", request_context=request_context
+            )
+            text_only = await memory.update_memory_unit(
+                bank_id, str(no_occ), text="The user loves tea.", request_context=request_context
+            )
+            cleared = await memory.update_memory_unit(
+                bank_id, str(no_occ), mentioned_at="", request_context=request_context
+            )
+
+        assert moved["mentioned_at"].startswith("2022-03-04T10:00:00")
+        assert moved["date"] == moved["mentioned_at"], "no occurrence: event_date follows the mention"
+        assert moved["edited_at"] is not None
+        assert kept_occ["mentioned_at"].startswith("2025-02-02")
+        assert kept_occ["date"].startswith("2023-06-01"), "an occurrence keeps the legacy date on itself"
+        assert text_only["mentioned_at"] == moved["mentioned_at"], "other edits leave the mention alone"
+        assert cleared["mentioned_at"] in (None, "")
+        assert cleared["date"] == "", "clearing the mention with no occurrence clears the legacy date"
+
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+    @pytest.mark.asyncio
     async def test_edit_replaces_entities(self, memory: MemoryEngine, request_context: RequestContext):
         bank_id = f"test-curation-editent-{uuid.uuid4().hex[:8]}"
         await _ensure_bank(memory, bank_id, request_context)
@@ -465,6 +600,93 @@ class TestEdit:
             )
             assert {r["canonical_name"] for r in names} == {"Alice", "Bob"}, "unit_entities rebuilt"
             assert wrong not in await _entity_ids_for(conn, m1), "wrong entity detached"
+
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+    @pytest.mark.asyncio
+    async def _near_duplicate_entity_bank(self, memory: MemoryEngine, request_context: RequestContext):
+        """A bank in the shape reported in #3479, returned as (bank_id, unit_id, typo_entity_id).
+
+        Extraction created a typo entity ("Dr Wall") that co-occurs with the other name in the
+        edit, so fuzzy scoring puts it above the 0.6 match threshold for the corrected spelling
+        "Dr. Waller" — name similarity 0.41 plus the full 0.3 co-occurrence bonus.
+        """
+        bank_id = f"test-curation-entmode-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(memory, bank_id, request_context)
+
+        pool = await memory._get_pool()
+        async with pool.acquire() as conn:
+            unit_id = await _insert_memory(conn, memory, bank_id, "Dr. Waller referred the patient to CareOrg.")
+            typo = await _insert_entity(conn, bank_id, "Dr Wall")
+            careorg = await _insert_entity(conn, bank_id, "CareOrg")
+            await _link_entity(conn, unit_id, typo)
+            await _link_entity(conn, unit_id, careorg)
+            # The co-occurrence edge is what lets the typo entity outscore the corrected name.
+            await conn.execute(
+                "INSERT INTO entity_cooccurrences (entity_id_1, entity_id_2, cooccurrence_count) VALUES ($1, $2, 5)",
+                *sorted([typo, careorg], key=str),
+            )
+        return bank_id, unit_id, typo
+
+    @pytest.mark.asyncio
+    async def test_edit_entities_unresolved_keeps_the_submitted_names(
+        self, memory: MemoryEngine, request_context: RequestContext
+    ):
+        """resolve_entities=False links the names the caller wrote (#3479)."""
+        bank_id, m1, typo = await self._near_duplicate_entity_bank(memory, request_context)
+        pool = await memory._get_pool()
+
+        with (
+            patch.object(memory, "submit_async_consolidation", new=AsyncMock()),
+            patch.object(memory, "submit_async_graph_maintenance", new=AsyncMock()),
+        ):
+            result = await memory.update_memory_unit(
+                bank_id,
+                str(m1),
+                entities=["Dr. Waller", "CareOrg"],
+                resolve_entities=False,
+                request_context=request_context,
+            )
+
+        assert set(result["entities"]) == {"Dr. Waller", "CareOrg"}, "the submitted names are stored verbatim"
+        async with pool.acquire() as conn:
+            linked = await conn.fetch(
+                "SELECT e.canonical_name FROM unit_entities ue "
+                "JOIN entities e ON e.id = ue.entity_id WHERE ue.unit_id = $1",
+                m1,
+            )
+            assert {r["canonical_name"] for r in linked} == {"Dr. Waller", "CareOrg"}
+            assert typo not in await _entity_ids_for(conn, m1), "the typo entity is detached, not reused"
+            assert await conn.fetchval("SELECT 1 FROM entities WHERE id = $1", typo), (
+                "the typo entity itself survives for the graph-maintenance sweep to reclaim"
+            )
+
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+    @pytest.mark.asyncio
+    async def test_edit_entities_default_still_resolves(self, memory: MemoryEngine, request_context: RequestContext):
+        """Omitting the flag keeps retain's resolution, so existing callers are unaffected.
+
+        This pins the backwards-compatible default rather than endorsing the outcome: the same
+        edit that resolve_entities=False gets right lands on the near-duplicate here.
+        """
+        bank_id, m1, typo = await self._near_duplicate_entity_bank(memory, request_context)
+        pool = await memory._get_pool()
+
+        with (
+            patch.object(memory, "submit_async_consolidation", new=AsyncMock()),
+            patch.object(memory, "submit_async_graph_maintenance", new=AsyncMock()),
+        ):
+            result = await memory.update_memory_unit(
+                bank_id,
+                str(m1),
+                entities=["Dr. Waller", "CareOrg"],
+                request_context=request_context,
+            )
+
+        assert set(result["entities"]) == {"Dr Wall", "CareOrg"}, "the default still resolves fuzzily"
+        async with pool.acquire() as conn:
+            assert typo in await _entity_ids_for(conn, m1)
 
         await memory.delete_bank(bank_id, request_context=request_context)
 
@@ -528,6 +750,8 @@ class TestCurationRelinking:
     tests below drain the queue inline: by the time ``update_memory_unit``
     returns, the links are already rebuilt.
     """
+
+    pytestmark = pytest.mark.memory_backend_incompatible
 
     @pytest.mark.asyncio
     async def test_edit_with_only_outgoing_links_queues_itself(
@@ -622,6 +846,7 @@ class TestCurationRelinking:
 
 class TestGuardsAndListing:
     @pytest.mark.asyncio
+    @pytest.mark.memory_backend_incompatible
     async def test_cannot_curate_observation(self, memory: MemoryEngine, request_context: RequestContext):
         bank_id = f"test-curation-obs-{uuid.uuid4().hex[:8]}"
         await _ensure_bank(memory, bank_id, request_context)
@@ -647,6 +872,7 @@ class TestGuardsAndListing:
         await memory.delete_bank(bank_id, request_context=request_context)
 
     @pytest.mark.asyncio
+    @pytest.mark.memory_backend_incompatible
     async def test_list_filters_by_state(self, memory: MemoryEngine, request_context: RequestContext):
         bank_id = f"test-curation-list-{uuid.uuid4().hex[:8]}"
         await _ensure_bank(memory, bank_id, request_context)
@@ -682,6 +908,7 @@ class TestGuardsAndListing:
         await memory.delete_bank(bank_id, request_context=request_context)
 
     @pytest.mark.asyncio
+    @pytest.mark.memory_backend_incompatible
     async def test_list_and_get_memory_units_include_metadata(
         self, memory: MemoryEngine, request_context: RequestContext
     ):
@@ -723,6 +950,7 @@ class TestGuardsAndListing:
         await memory.delete_bank(bank_id, request_context=request_context)
 
     @pytest.mark.asyncio
+    @pytest.mark.memory_backend_incompatible
     async def test_list_filters_by_document(self, memory: MemoryEngine, request_context: RequestContext):
         bank_id = f"test-curation-doc-{uuid.uuid4().hex[:8]}"
         await _ensure_bank(memory, bank_id, request_context)
@@ -762,6 +990,7 @@ class TestGuardsAndListing:
         await memory.delete_bank(bank_id, request_context=request_context)
 
     @pytest.mark.asyncio
+    @pytest.mark.memory_backend_incompatible
     async def test_list_filters_by_entity(self, memory: MemoryEngine, request_context: RequestContext):
         bank_id = f"test-curation-entity-{uuid.uuid4().hex[:8]}"
         await _ensure_bank(memory, bank_id, request_context)
@@ -864,6 +1093,8 @@ class TestCausalLinkPreservation:
     edge drops it for good. Edits must leave them alone, and the
     invalidate/revert round-trip must carry them through the archive.
     """
+
+    pytestmark = pytest.mark.memory_backend_incompatible
 
     @pytest.mark.asyncio
     async def test_edit_preserves_causal_links_and_drops_derived(

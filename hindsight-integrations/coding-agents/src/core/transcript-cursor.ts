@@ -1,7 +1,7 @@
 /** Cursor CLI transcript reader for its `stop` write-back hook. */
-import { readFileSync } from "node:fs";
 import type { TransportTurn } from "./chat";
-import { actionLine, stripInjectedMemory } from "./transcript-util";
+import { readJsonl } from "./jsonl";
+import { toolTurn, stripInjectedMemory } from "./transcript-util";
 
 interface ContentBlock {
   type?: string;
@@ -35,15 +35,8 @@ function textFrom(content: string | ContentBlock[] | undefined): string {
 
 /** Parse Cursor's JSONL message and tool-call events into durable text and compact action turns. */
 export function readCursorTranscript(path: string): TransportTurn[] {
-  let raw: string;
-  try {
-    raw = readFileSync(path, "utf8");
-  } catch {
-    return [];
-  }
-
   const turns: TransportTurn[] = [];
-  for (const rawLine of raw.split("\n")) {
+  for (const rawLine of readJsonl(path)) {
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawLine);
@@ -64,19 +57,12 @@ export function readCursorTranscript(path: string): TransportTurn[] {
       if (role === "assistant" && Array.isArray(content)) {
         for (const block of content) {
           if (block?.type === "tool_use" && typeof block.name === "string") {
-            turns.push(
-              withTimestamp(
-                { role: "action", content: actionLine(block.name, block.input) },
-                line.timestamp
-              )
-            );
+            turns.push(withTimestamp(toolTurn(block.name, block.input), line.timestamp));
           }
         }
       }
     } else if (line.type === "tool_call" && typeof line.name === "string") {
-      turns.push(
-        withTimestamp({ role: "action", content: actionLine(line.name, line.args) }, line.timestamp)
-      );
+      turns.push(withTimestamp(toolTurn(line.name, line.args), line.timestamp));
     }
   }
   return turns;

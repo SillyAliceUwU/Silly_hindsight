@@ -11,11 +11,11 @@ Two groups of callers:
   filtering, the observation inheritance, the derived entity edges, the
   colouring and the response assembly. These functions answer only "which
   memories", "which entity postings" and "which stored edges".
-* **The graph-maintenance job.** :func:`enqueue_relink_victims` runs inside the
-  delete transaction; :func:`relink_pass`, :func:`prune_orphan_entities` and
-  :func:`prune_stale_cooccurrences` are the three reconciliation passes the job
-  drives. The job keeps the orchestration (pass ordering, the deadlock retry
-  around the sweeps, the timing log); each function here does the pass's work.
+* **The graph-maintenance job.** :func:`enqueue_relink_victims` and
+  :func:`enqueue_entity_prune_candidates` run inside the delete transaction;
+  :func:`relink_pass` and :func:`entity_prune_pass` are the two drain loops the
+  job drives. The job keeps the orchestration (pass ordering, the time budget,
+  the timing log); each function here does the pass's work.
 
 :func:`entity_memory_counts` and :func:`entities_for_units` are the two entity
 postings reads that are not part of the graph view but read the same join table.
@@ -28,13 +28,19 @@ answers them with zeroes rather than with SQL.
 from __future__ import annotations
 
 import logging
+import time
 import uuid as uuid_module
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ....config import get_config
 from ...db.base import DatabaseConnection
-from ...retain.link_utils import (
+from ...db_utils import acquire_with_retry
+from ...search.tags import TagGroup, TagsMatch, build_tag_filter_clause
+from ..base import GRAPH_MAX_EDGES, EntityPrunePassResult, RelinkPassResult
+from .links import (
     MAX_TEMPORAL_LINKS_PER_UNIT,
     _bulk_insert_links,
     _normalize_datetime,
@@ -42,6 +48,13 @@ from ...retain.link_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _as_uuid(value: Any) -> uuid_module.UUID:
+    """Coerce an id to UUID. ``id::text`` comes back as str on PostgreSQL, but the Oracle
+    backend drops the cast and decodes RAW(16) id columns straight to UUID."""
+    return value if isinstance(value, uuid_module.UUID) else uuid_module.UUID(str(value))
+
 
 # Mirrors the ``top_k`` default in ``compute_semantic_links_ann`` at retain
 # time. If you change one, change the other — otherwise victims would either
@@ -55,13 +68,45 @@ MAX_SEMANTIC_LINKS_PER_UNIT = 50
 # under 1s.
 _DRAIN_BATCH_SIZE = 50
 
+# A claimed queue row is finished within one batch, well under a second; a claim
+# this old belongs to a batch that failed or a worker that died mid-batch, so the
+# row is claimable again. A failed batch is retried no sooner than this.
+_CLAIM_STALE_AFTER = timedelta(minutes=10)
+
 # Defensive guard against runaway relink loops — at _DRAIN_BATCH_SIZE units per
 # iteration that's 500k targets, far beyond any realistic single-bank backlog.
 _RELINK_ITERATION_CAP = 10000
 
-# Cap at 10k edges — the UI can't usefully render more, and uncapped queries
-# on highly-connected graphs (e.g. 1000 nodes with 500k+ edges) are too slow.
-_GRAPH_MAX_EDGES = 10000
+# Candidate entities claimed per entity-prune iteration.
+#
+# The binding cost is the cooccurrence prune: a candidate drags in every
+# cooccurrence pair it appears in, and the statement builds a set of currently
+# live pairs (#3367) seeded from those candidates' units to judge them against.
+# Measured on a deliberately dense fixture (100k entities, 1.5M unit_entities,
+# 2.86M cooccurrences, endpoints holding 150-400 postings each):
+#
+#     batch  50 →  16-65ms     <- here
+#     batch 500 →  265s        <- the planner flips to a per-row plan and the
+#                                 statement blows the 60s command timeout
+#
+# So the batch size, not the bank size, is what has to stay bounded — and it has
+# to stay small enough that the planner keeps choosing the hash anti-join.
+# Raising it trades away three orders of magnitude of margin; don't, without
+# re-measuring against a bank with hub entities.
+#
+# Also stays under Oracle's 1000-element IN-list limit, since ops_oracle expands
+# ``= ANY(...)`` into an explicit list.
+_ENTITY_PRUNE_BATCH_SIZE = 50
+
+# Deadlock retries per entity-prune batch. The batch is idempotent, so a retry
+# only re-deletes what is still dead; a handful of attempts clears the
+# contention window a concurrent retain opens.
+_PRUNE_BATCH_MAX_RETRIES = 3
+
+# Unit ids per candidate-lookup round-trip when enqueueing. Bounded by Oracle's
+# 1000-element IN-list limit (ops_oracle expands ``= ANY(...)`` into a literal
+# list), which a bulk delete would otherwise blow straight through.
+_ENQUEUE_LOOKUP_CHUNK = 500
 
 # Columns the graph view renders: nodes take id/text/date/context/entities,
 # the table rows take the rest, and `source_memory_ids` is what lets the caller
@@ -137,7 +182,8 @@ async def graph_units(
     document_id: str | None = None,
     chunk_id: str | None = None,
     tags: list[str] | None = None,
-    tags_match: str = "all_strict",
+    tags_match: TagsMatch = "all_strict",
+    tag_groups: list[TagGroup] | None = None,
     limit: int = 1000,
 ) -> dict[str, Any]:
     """Memory nodes for the graph view, plus the total matching count.
@@ -148,7 +194,7 @@ async def graph_units(
     observation whose *sources* carry them, since observations have neither of
     their own.
     """
-    from ...search.tags import build_tags_where_clause_simple
+    from ...search.tags import build_tag_groups_where_clause, build_tags_where_clause_simple
 
     ops = _ops_for(conn)
     conditions: list[str] = []
@@ -187,6 +233,10 @@ async def graph_units(
         # Exact match with no tags is the "global" scope: rows carrying no tags at
         # all. (Other modes treat empty tags as "no filter".)
         conditions.append("(tags IS NULL OR tags = '{}')")
+    if tag_groups:
+        groups = build_tag_groups_where_clause(tag_groups, len(params) + 1)
+        conditions.append(groups.sql.removeprefix("AND "))
+        params.extend(groups.params)
 
     where_clause = "WHERE " + " AND ".join(conditions) if conditions else ""
 
@@ -276,7 +326,7 @@ async def graph_direct_links(
         LIMIT $2
         """,
         _as_uuids(unit_ids),
-        _GRAPH_MAX_EDGES,
+        GRAPH_MAX_EDGES,
     )
     return [dict(row) for row in rows]
 
@@ -290,8 +340,15 @@ async def entity_memory_counts(
     fq_table: Callable[[str], str],
     bank_id: str,
     entity_ids: list[str] | None = None,
+    tags: list[str] | None = None,
+    tags_match: TagsMatch = "any",
+    tag_groups: list | None = None,
 ) -> dict[str, int]:
     """Live memory count per entity id, for the entities in ``bank_id``.
+
+    ``tags``/``tags_match``/``tag_groups`` count only the matching memories. The clause runs in an
+    unaliased subquery because the Oracle rewriter needs a bare ``tags`` column
+    (see ``visible_entity_stats_sql``); with no filter the query is unchanged.
 
     The GROUP BY is what makes this an orphan test: an entity with no surviving
     `unit_entities` row produces no group, so it is simply absent from the
@@ -301,7 +358,11 @@ async def entity_memory_counts(
     and joining is what keeps the count to *live* memories (deleted units take
     their postings with them via ON DELETE CASCADE).
     """
-    params: list[Any] = [bank_id]
+    built = build_tag_filter_clause(tags, tags_match, tag_groups, param_offset=2)
+    params: list[Any] = [bank_id, *built.params]
+    tag_filter = ""
+    if built.sql:
+        tag_filter = f"AND mu.id IN (SELECT id FROM {fq_table('memory_units')} WHERE bank_id = $1 {built.sql})"
     entity_filter = ""
     if entity_ids is not None:
         if not entity_ids:
@@ -315,6 +376,7 @@ async def entity_memory_counts(
         FROM {fq_table("unit_entities")} ue
         JOIN {fq_table("memory_units")} mu ON mu.id = ue.unit_id
         WHERE mu.bank_id = $1
+        {tag_filter}
         {entity_filter}
         GROUP BY ue.entity_id
         """,
@@ -436,16 +498,86 @@ async def entity_map_for_units(
         _as_uuids(unit_ids),
     )
     by_unit: dict[str, list[dict[str, str]]] = {}
+    # A set per unit, not a scan of its bucket per row: an observation inheriting hundreds of
+    # entities made the scan quadratic, on the event loop (#7029).
+    seen: set[tuple[str, str]] = set()
     for row in rows:
         unit_key = str(row["unit_id"])
         entity_id = str(row["entity_id"])
         bucket = by_unit.setdefault(unit_key, [])
-        if not any(existing["entity_id"] == entity_id for existing in bucket):
+        if (unit_key, entity_id) not in seen:
+            seen.add((unit_key, entity_id))
             bucket.append({"entity_id": entity_id, "canonical_name": row["canonical_name"]})
     return by_unit
 
 
+async def resolve_entity_names(
+    *,
+    conn: DatabaseConnection,
+    fq_table: Callable[[str], str],
+    bank_id: str,
+    entity_ids: list[str],
+) -> dict[str, str]:
+    """``{entity_id: canonical_name}`` for the given ids, scoped to ``bank_id``.
+
+    The label half of :func:`entity_map_for_units`, for a backend that already
+    carries a unit's entity ids on the recalled result: recall builds the
+    unit->entity map from those ids and needs only the names, so this resolves the
+    ``entities`` registry once without re-fetching any memory. Bank-scoped like the
+    sibling registry reads (the ``entities`` table has a ``bank_id`` column).
+
+    Ids that don't parse as UUIDs are dropped rather than raised — a malformed id
+    on a store's result payload must not turn into a DB error mid-recall — and ids
+    with no registry row (or in another bank) are simply absent from the result.
+    """
+    if not entity_ids:
+        return {}
+    # Bind ``uuid.UUID`` objects for the ``uuid[]`` param (repo convention, see
+    # ``_as_uuids``), but coerce defensively: skip anything unparseable instead of
+    # letting the whole resolve raise.
+    uuids: list = []
+    for raw in {str(e) for e in entity_ids}:
+        try:
+            uuids.append(_as_uuid(raw))
+        except (ValueError, AttributeError, TypeError):
+            continue
+    if not uuids:
+        return {}
+    rows = await conn.fetch(
+        f"SELECT id, canonical_name FROM {fq_table('entities')} WHERE id = ANY($1::uuid[]) AND bank_id = $2",
+        uuids,
+        bank_id,
+    )
+    return {str(row["id"]): row["canonical_name"] for row in rows}
+
+
 # --------------------------------------------------------------- maintenance
+
+
+async def enqueue_graph_maintenance_at_commit(
+    conn: DatabaseConnection,
+    fq_table: Callable[[str], str],
+    bank_id: str,
+    unit_ids: Iterable[Any],
+) -> None:
+    """Queue ``unit_ids`` for relinking as the last statement of the caller's transaction.
+
+    The queue insert locks every already-queued row it touches (#3034), and those
+    locks last until commit. Run early in a retain or an edit, they made every other
+    writer of the same bank wait out that whole transaction (#6417). Held back to
+    commit time they last milliseconds, and the #3034 guarantee still holds: a
+    worker that claimed the row earlier loses the claim to this insert, so its
+    finishing delete leaves the row queued for a pass over the committed state.
+    """
+    table = fq_table("graph_maintenance_queue")
+
+    async def _flush(c: DatabaseConnection, ids: list[Any]) -> None:
+        await _ops_for(c).enqueue_graph_maintenance(c, table, bank_id, ids)
+
+    if isinstance(conn, DatabaseConnection):
+        await conn.add_before_commit(f"graph_maintenance:{table}:{bank_id}", unit_ids, _flush)
+    else:  # a bare driver connection (pool-level callers) has no commit hook
+        await _flush(conn, sorted(set(unit_ids)))
 
 
 async def enqueue_relink_victims(
@@ -481,7 +613,6 @@ async def enqueue_relink_victims(
     if not affected_unit_ids:
         return 0
 
-    ops = _ops_for(conn)
     affected_uuids = _as_uuids(affected_unit_ids)
     affected_str_set = {str(uid) for uid in affected_uuids}
 
@@ -508,12 +639,7 @@ async def enqueue_relink_victims(
     if not victim_ids:
         return 0
 
-    await ops.enqueue_graph_maintenance(
-        conn,
-        fq_table("graph_maintenance_queue"),
-        bank_id,
-        list(victim_ids),
-    )
+    await enqueue_graph_maintenance_at_commit(conn, fq_table, bank_id, victim_ids)
 
     logger.debug(
         f"[GRAPH_MAINT] Enqueued {len(victim_ids)} relink victims in "
@@ -528,24 +654,35 @@ async def relink_pass(
     fq_table: Callable[[str], str],
     bank_id: str,
     config: Any,
-) -> dict:
+    deadline: float | None = None,
+) -> RelinkPassResult:
     """Drain ``graph_maintenance_queue`` for ``bank_id``, topping up lost links.
 
-    Per-iteration loop: claim → top up → commit. We rely on submit-time
-    dedup to keep at most one job per bank running, so no need for
-    SKIP LOCKED.
+    Per-iteration loop: claim → top up → commit. We rely on at most one job per
+    bank running, so no need for SKIP LOCKED. Submit-time dedup alone does NOT
+    give that — it only inspects 'pending' rows — so the guarantee comes from
+    ``claim_tasks``, which refuses to claim a graph_maintenance row for a bank
+    that already has one in flight (``bank_serialization_sql``,
+    #3230). Without it these claims convoy: they lock queue rows ``FOR UPDATE``
+    with no ``SKIP LOCKED``, so a second run blocks on the first while holding a
+    worker slot.
 
     Takes ``backend`` rather than a connection because the loop spans several
     transactions — one per claimed batch, plus a separate connection for the ANN
     probe — so it has to acquire its own.
 
     ``config`` is the caller's resolved configuration. The Postgres pass takes
-    its caps from retain's link_utils (so relink and retain agree on what "full"
+    its caps from retain's links module (so relink and retain agree on what "full"
     means) and never reads it; it is accepted so a store that *does* tune its
     relinking gets it.
 
+    ``deadline`` is a ``time.monotonic()`` value past which no new batch is
+    claimed. Each batch commits before the next is claimed, so stopping early
+    keeps the work already done and leaves the rest queued for the next run.
+
     Returns:
-        ``{"relink_units_processed": int, "relink_links_added": int}``.
+        A :class:`RelinkPassResult`. ``queue_exhausted`` is False when the
+        deadline (or the iteration cap) stopped the drain with rows still queued.
     """
     del config  # accepted for symmetry with stores that tune their own relinking
     ops = backend.ops
@@ -553,21 +690,28 @@ async def relink_pass(
     units_processed = 0
     links_added = 0
     iterations = 0
+    drained = True
     while True:
-        from ...memory_engine import acquire_with_retry
+        if deadline is not None and time.monotonic() >= deadline:
+            drained = False
+            break
 
+        queue = fq_table("graph_maintenance_queue")
+        claimed_at = datetime.now(UTC)
         async with acquire_with_retry(backend) as conn:
+            # Claim and relink in separate transactions (#6417): the claim's row
+            # locks last milliseconds, so writers re-queuing these units never wait
+            # out a relink, and the relink holds no queue lock until its final
+            # delete — a writer it waits on can always reach its own commit.
             async with conn.transaction():
                 unit_ids = await ops.claim_graph_maintenance_batch(
-                    conn,
-                    fq_table("graph_maintenance_queue"),
-                    bank_id,
-                    _DRAIN_BATCH_SIZE,
+                    conn, queue, bank_id, _DRAIN_BATCH_SIZE, claimed_at, claimed_at - _CLAIM_STALE_AFTER
                 )
-                if not unit_ids:
-                    break
-
+            if not unit_ids:
+                break
+            async with conn.transaction():
                 links_added += await _relink_batch(conn, fq_table, bank_id, unit_ids, ops, backend)
+                await ops.finish_graph_maintenance_batch(conn, queue, bank_id, unit_ids, claimed_at)
 
         units_processed += len(unit_ids)
         iterations += 1
@@ -579,9 +723,14 @@ async def relink_pass(
                 f"[GRAPH_MAINT] bank={bank_id} hit iteration cap ({iterations}); aborting relink "
                 f"(units_processed={units_processed}, links_added={links_added})"
             )
+            drained = False
             break
 
-    return {"relink_units_processed": units_processed, "relink_links_added": links_added}
+    return RelinkPassResult(
+        units_processed=units_processed,
+        links_added=links_added,
+        queue_exhausted=drained,
+    )
 
 
 async def _relink_batch(
@@ -596,7 +745,7 @@ async def _relink_batch(
     # Load each victim's metadata. Victims whose units were deleted between
     # enqueue and now silently drop out — exactly the no-op behaviour we want
     # for stale queue rows.
-    victim_uuids = [uuid_module.UUID(vid) for vid in victim_ids]
+    victim_uuids = [_as_uuid(vid) for vid in victim_ids]
     victim_rows = await conn.fetch(
         f"""
         SELECT id::text AS id, event_date, fact_type, embedding::text AS embedding
@@ -612,7 +761,7 @@ async def _relink_batch(
     if not victim_rows:
         return 0
 
-    alive_uuids = [uuid_module.UUID(row["id"]) for row in victim_rows]
+    alive_uuids = [_as_uuid(row["id"]) for row in victim_rows]
 
     # Count current outgoing temporal/semantic links per victim so we only
     # probe for the ones genuinely below cap. Saves the bulk of the work when
@@ -638,7 +787,7 @@ async def _relink_batch(
     new_links: list[tuple] = []
 
     if temporal_needs:
-        lateral_unit_ids = [uuid_module.UUID(r["id"]) for r in temporal_needs if r["event_date"] is not None]
+        lateral_unit_ids = [_as_uuid(r["id"]) for r in temporal_needs if r["event_date"] is not None]
         lateral_event_dates = [
             _normalize_datetime(r["event_date"]) for r in temporal_needs if r["event_date"] is not None
         ]
@@ -674,8 +823,6 @@ async def _relink_batch(
         if counts.get((r["id"], "semantic"), 0) < MAX_SEMANTIC_LINKS_PER_UNIT and r["embedding"] is not None
     ]
     if semantic_needs:
-        from ...memory_engine import acquire_with_retry
-
         seed_ids = [r["id"] for r in semantic_needs]
         seed_embs = [r["embedding"] for r in semantic_needs]
         seed_ftypes = [r["fact_type"] for r in semantic_needs]
@@ -705,75 +852,211 @@ async def _relink_batch(
         conn,
         new_links,
         bank_id=bank_id,
-        skip_exists_check=False,
         ops=ops,
     )
     return len(new_links)
 
 
-async def prune_orphan_entities(
+async def enqueue_entity_prune_candidates(
     *,
     conn: DatabaseConnection,
     fq_table: Callable[[str], str],
     bank_id: str,
+    affected_unit_ids: list,
 ) -> int:
-    """Delete ``entities`` rows in the bank with no remaining ``unit_entities``
-    references. Returns the number pruned.
+    """Enqueue the entities ``affected_unit_ids`` reference as prune candidates.
 
-    FK ON DELETE CASCADE on ``entity_cooccurrences`` then removes any
-    cooccurrence row pointing at the pruned entities — which is why this runs
-    before :func:`prune_stale_cooccurrences` rather than after.
+    Also gives back the ``mention_count`` those units' postings contributed:
+    this is the one choke point every unlink path goes through (document
+    replace/delete, memory delete, invalidation, an edit that rewrites the
+    entity set), and it is called exactly where the counts are still readable,
+    so the decrement belongs here rather than repeated at six call sites.
+    ``mention_count`` is otherwise increment-only, and the drift is proportional
+    to how often documents are updated (#4291).
 
-    A bank-wide single-statement delete, cheap when there's nothing to do. It is
-    idempotent (rerunning only deletes what is still orphaned), so the caller is
-    free to retry the whole transaction on deadlock.
+    Must run inside the same transaction that removes those units (or their
+    ``unit_entities`` rows), *before* the delete or cascade fires — afterwards
+    there is no posting left to read the entity ids from, and the entity is
+    stranded as an orphan nothing will ever look at again.
+
+    Enqueueing an entity that turns out to still be referenced is free: the
+    drain re-checks and keeps it. Over-enqueueing is always the safe direction.
+    The decrement is not free in the same way, which is why it counts the
+    postings actually going rather than assuming one per unit.
+
+    Returns:
+        Number of candidate entities enqueued.
     """
+    if not affected_unit_ids:
+        return 0
+
     ops = _ops_for(conn)
-    return await ops.prune_orphan_entities(
-        conn,
-        fq_table("entities"),
-        fq_table("unit_entities"),
-        bank_id,
-    )
+    queue_table = fq_table("entity_maintenance_queue")
+    ue_table = fq_table("unit_entities")
+    entities_table = fq_table("entities")
+    # Sorted before chunking: each chunk locks its memory rows ascending, so the
+    # whole call does too and two overlapping bulk releases cannot cycle (#6229).
+    unit_uuids = sorted(_as_uuids(list(affected_unit_ids)))
+
+    # Chunked because a bulk delete can hand in thousands of unit ids and the
+    # lookup binds them with `= ANY(...)`, which ops_oracle expands into a
+    # literal IN list — Oracle caps those at 1000 elements.
+    enqueued = 0
+    for start in range(0, len(unit_uuids), _ENQUEUE_LOOKUP_CHUNK):
+        enqueued += await ops.release_entity_postings(
+            conn,
+            queue_table,
+            entities_table,
+            ue_table,
+            fq_table("memory_units"),
+            bank_id,
+            unit_uuids[start : start + _ENQUEUE_LOOKUP_CHUNK],
+        )
+    return enqueued
 
 
-async def prune_stale_cooccurrences(
+@dataclass
+class _PruneBatch:
+    """One entity-prune iteration's counters (avoids a bare tuple return)."""
+
+    claimed: int
+    orphan_entities_pruned: int
+    stale_cooccurrences_pruned: int
+
+
+async def entity_prune_pass(
     *,
-    conn: DatabaseConnection,
+    backend: Any,
     fq_table: Callable[[str], str],
     bank_id: str,
-) -> int:
-    """Delete cooccurrence rows no current memory witnesses. Returns the count.
+    deadline: float | None = None,
+) -> EntityPrunePassResult:
+    """Drain ``entity_maintenance_queue`` for ``bank_id``, pruning what died.
 
-    Defensive sweep for rows where both endpoints still exist but no current
-    memory_unit references both of them — the cooccurrence was real at the time
-    it was recorded, but every unit that witnessed it has since been deleted.
-    :func:`prune_orphan_entities` cascades the *missing-entity* case via FK; this
-    pass catches the *stale-count* case it cannot see.
+    Per-iteration loop: claim → prune → commit, mirroring :func:`relink_pass`.
+    Each iteration does two deletes over the claimed batch:
 
-    Like the orphan prune, a bank-wide idempotent sweep backed by indexes, so
-    it's cheap when there's nothing to do and safe for the caller to retry.
+    1. **Orphan entities** — candidates with no remaining ``unit_entities`` row.
+       FK ON DELETE CASCADE on ``entity_cooccurrences`` takes their cooccurrence
+       rows with them, which is why this runs first.
+    2. **Stale cooccurrences** — pairs incident to a surviving candidate where
+       both entities still exist but no current unit witnesses them together.
+       The cooccurrence was real when recorded; every unit that saw it has since
+       been deleted. The FK cascade above cannot see this case.
+
+    Both deletes are scoped to the claimed batch. They used to be bank-wide
+    statements re-run on every invocation — the orphan prune probing once per
+    entity in the bank, the cooccurrence prune evaluating an INTERSECT per
+    cooccurrence row in the bank — so their cost tracked the size of the bank
+    rather than the size of the delete, and past a few million rows they could
+    no longer finish inside asyncpg's command timeout. The job then failed on
+    every run, forever, on exactly the banks that most needed it (#3222).
+
+    Committing per batch is what makes the pass resumable: work already done
+    stays done when ``deadline`` cuts the drain short or the task dies, and the
+    next run picks up the remaining queue rows.
+
+    Args:
+        backend: Database backend — the loop spans a transaction per batch, so
+            it acquires its own connections.
+        fq_table: Schema-qualifier for table names.
+        bank_id: Bank to drain.
+        deadline: ``time.monotonic()`` value past which no new batch is claimed.
+            ``None`` drains to empty.
+
+    Returns:
+        An :class:`EntityPrunePassResult`. ``queue_exhausted`` is False when the
+        deadline stopped the drain with rows still queued.
     """
-    ops = _ops_for(conn)
-    return await ops.prune_stale_cooccurrences(
-        conn,
-        fq_table("entity_cooccurrences"),
-        fq_table("unit_entities"),
-        fq_table("entities"),
-        bank_id,
+    from ...db_utils import retry_with_backoff
+
+    examined = 0
+    orphans_pruned = 0
+    stale_pruned = 0
+    drained = True
+
+    while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            drained = False
+            break
+
+        async def _run_batch() -> _PruneBatch:
+            async with acquire_with_retry(backend) as conn:
+                async with conn.transaction():
+                    ops = backend.ops
+                    entity_ids = await ops.claim_entity_maintenance_batch(
+                        conn,
+                        fq_table("entity_maintenance_queue"),
+                        bank_id,
+                        _ENTITY_PRUNE_BATCH_SIZE,
+                    )
+                    if not entity_ids:
+                        return _PruneBatch(claimed=0, orphan_entities_pruned=0, stale_cooccurrences_pruned=0)
+
+                    orphaned = await ops.prune_orphan_entities(
+                        conn,
+                        fq_table("entities"),
+                        fq_table("unit_entities"),
+                        bank_id,
+                        entity_ids,
+                    )
+                    # The orphan prune above cascades cooccurrences via FK. This
+                    # second delete catches the *stale-count* case: both entities
+                    # still exist but no current unit witnesses them together.
+                    stale = await ops.prune_stale_cooccurrences(
+                        conn,
+                        fq_table("entity_cooccurrences"),
+                        fq_table("unit_entities"),
+                        entity_ids,
+                    )
+                    return _PruneBatch(
+                        claimed=len(entity_ids),
+                        orphan_entities_pruned=orphaned,
+                        stale_cooccurrences_pruned=stale,
+                    )
+
+        # Retry the batch on deadlock. Both deletes take their row locks in the
+        # same order the concurrent retain writers do (entity id for the entity
+        # upsert, (entity_id_1, entity_id_2) for the cooccurrence upsert), so a
+        # cycle should not form on Postgres at all; this stays as the backstop
+        # for the paths that ordering can't cover — the FK cascade out of the
+        # orphan prune, and Oracle, whose DELETE can't carry the ordered-lock
+        # CTE. Both deletes are idempotent, so re-running the batch is safe.
+        #
+        # Deliberately narrower than the budget the bank-wide sweep used (8).
+        # `retry_with_backoff` treats a TimeoutError as transient, which was
+        # ruinous while the statement was O(bank): a sweep that could never
+        # finish inside the command timeout was re-run nine times, burning ten
+        # minutes of a worker slot per task attempt (#3222). A bounded batch
+        # that times out is not slow work, it is a sick database — retry a few
+        # times and let the failure surface.
+        batch = await retry_with_backoff(_run_batch, max_retries=_PRUNE_BATCH_MAX_RETRIES)
+        if batch.claimed == 0:
+            break
+
+        examined += batch.claimed
+        orphans_pruned += batch.orphan_entities_pruned
+        stale_pruned += batch.stale_cooccurrences_pruned
+
+    return EntityPrunePassResult(
+        entities_examined=examined,
+        orphan_entities_pruned=orphans_pruned,
+        stale_cooccurrences_pruned=stale_pruned,
+        queue_exhausted=drained,
     )
 
 
 __all__ = [
     "MAX_SEMANTIC_LINKS_PER_UNIT",
+    "enqueue_entity_prune_candidates",
     "enqueue_relink_victims",
     "entities_for_units",
     "entity_map_for_units",
     "entity_memory_counts",
+    "entity_prune_pass",
     "graph_direct_links",
     "graph_entity_rows",
     "graph_units",
-    "prune_orphan_entities",
-    "prune_stale_cooccurrences",
     "relink_pass",
+    "resolve_entity_names",
 ]

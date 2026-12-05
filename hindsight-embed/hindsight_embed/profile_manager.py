@@ -7,12 +7,14 @@ Each profile has its own config, daemon lock, log file, and port.
 import hashlib
 import json
 import logging
+import math
 import os
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import IO, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -21,34 +23,67 @@ logger = logging.getLogger(__name__)
 # ==============================================================================
 # Why not use a library like portalocker or fasteners?
 #
-# 1. Minimal dependency: Our use case is extremely simple - only basic
-#    exclusive file locking for metadata persistence. Adding a new dependency
-#    (even a small one) for such a narrow use case is unnecessary.
+# 1. Minimal dependency: Our use case is narrow — exclusive locking for
+#    metadata persistence and daemon-start serialization. Adding a new
+#    dependency for that is unnecessary.
 #
 # 2. Portability: We only need to support the two major platforms (Unix and
-#    Windows), both of which have well-understood file locking mechanisms
-#    that can be implemented in ~10 lines of code each.
+#    Windows), both of which expose a non-blocking exclusive lock primitive
+#    that we drive from one shared retry loop below.
 #
 # 3. Maintainability: The code is straightforward and has no external
 #    dependencies to track or update. The locking logic is localized here,
 #    making it easy to understand and modify if needed.
 #
-# 4. Feature scope: Libraries like portalocker provide many features we don't
-#    need (timeout handling, shared locks, lock files, etc.), which would add
-#    unnecessary complexity to our simple use case.
-#
-# If our locking requirements become more complex in the future (e.g., needing
-# timeouts, better error handling, or supporting more edge cases), reconsider
-# using a dedicated library like portalocker.
+# Locks are acquired with a bounded wait, never an unbounded blocking call:
+# the Windows `msvcrt.LK_LOCK` mode retries internally exactly 10 times and
+# then raises, which made concurrent daemon starts for the same profile fail
+# non-deterministically (issue #3100). Both platforms now take the
+# non-blocking mode in a retry loop with exponential backoff, and time out
+# with an error naming the lock file and its recorded holder.
 # ==============================================================================
+
+ENV_LOCK_TIMEOUT = "HINDSIGHT_EMBED_LOCK_TIMEOUT"
+# The daemon-start path holds the profile lock for the whole startup sequence
+# (up to HINDSIGHT_EMBED_DAEMON_STARTUP_TIMEOUT, 180s by default), so the wait
+# budget has to comfortably exceed that or a legitimate concurrent start would
+# time out waiting for the winner.
+DEFAULT_LOCK_TIMEOUT = 300.0
+_LOCK_RETRY_INITIAL = 0.01
+_LOCK_RETRY_MAX = 0.25
+
+
+class ProfileLockTimeout(TimeoutError):
+    """Raised when an exclusive lock could not be acquired within the timeout."""
+
+
+def _default_lock_timeout() -> float:
+    """Lock wait budget in seconds, overridable via HINDSIGHT_EMBED_LOCK_TIMEOUT."""
+    raw = os.getenv(ENV_LOCK_TIMEOUT)
+    if raw is None:
+        return DEFAULT_LOCK_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    # Reject nan/inf/non-positive: an unbounded wait is the bug being fixed.
+    if not math.isfinite(value) or value <= 0:
+        logger.warning("Invalid %s=%r; using %s", ENV_LOCK_TIMEOUT, raw, DEFAULT_LOCK_TIMEOUT)
+        return DEFAULT_LOCK_TIMEOUT
+    return value
+
 
 if sys.platform != "win32":
     import fcntl
 
-    def lock_file(file_obj):
-        fcntl.flock(file_obj.fileno(), fcntl.LOCK_EX)
+    def _try_lock(file_obj: IO[str]) -> bool:
+        try:
+            fcntl.flock(file_obj.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
 
-    def unlock_file(file_obj):
+    def _release_lock(file_obj: IO[str]) -> None:
         fcntl.flock(file_obj.fileno(), fcntl.LOCK_UN)
 else:
     import msvcrt
@@ -60,16 +95,130 @@ else:
     # position), then unlock — at which point the unlock request targets a
     # byte past the data and Windows returns EACCES. Seek to 0 on both sides
     # so lock and unlock always act on byte 0.
-    def lock_file(file_obj):
+    def _try_lock(file_obj: IO[str]) -> bool:
         file_obj.seek(0)
-        msvcrt.locking(file_obj.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            msvcrt.locking(file_obj.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
 
-    def unlock_file(file_obj):
+    def _release_lock(file_obj: IO[str]) -> None:
         file_obj.seek(0)
         msvcrt.locking(file_obj.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-import httpx
+def _owner_path(file_obj: IO[str]) -> Optional[Path]:
+    """Sidecar file recording the PID currently holding `file_obj`'s lock.
+
+    The lock file itself is opened with mode "w" by callers, so a waiter
+    truncates it before it ever tries to lock — the holder's identity cannot
+    live there. The sidecar is only ever written by the lock holder.
+    """
+    name = getattr(file_obj, "name", None)
+    if not isinstance(name, str):
+        return None
+    return Path(name + ".owner")
+
+
+def _record_lock_owner(file_obj: IO[str]) -> None:
+    path = _owner_path(file_obj)
+    if path is None:
+        return
+    try:
+        path.write_text(str(os.getpid()))
+    except OSError:
+        logger.debug("Could not record lock owner for %s", path, exc_info=True)
+
+
+def _clear_lock_owner(file_obj: IO[str]) -> None:
+    path = _owner_path(file_obj)
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.debug("Could not clear lock owner for %s", path, exc_info=True)
+
+
+def _describe_lock_holder(file_obj: IO[str]) -> str:
+    path = _owner_path(file_obj)
+    if path is None:
+        return ""
+    try:
+        holder = path.read_text().strip()
+    except OSError:
+        return ""
+    return f" (held by PID {holder})" if holder else ""
+
+
+def lock_file(file_obj: IO[str], timeout: Optional[float] = None) -> None:
+    """Acquire an exclusive lock on `file_obj`, waiting up to `timeout` seconds.
+
+    Raises:
+        ProfileLockTimeout: if the lock is still held when the budget expires.
+    """
+    budget = _default_lock_timeout() if timeout is None else timeout
+    deadline = time.monotonic() + max(budget, 0.0)
+    delay = _LOCK_RETRY_INITIAL
+    while True:
+        if _try_lock(file_obj):
+            _record_lock_owner(file_obj)
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            name = getattr(file_obj, "name", "<unknown>")
+            raise ProfileLockTimeout(
+                f"Timed out after {budget:g}s waiting for the lock on {name}{_describe_lock_holder(file_obj)}. "
+                f"Set {ENV_LOCK_TIMEOUT} to wait longer, or remove the lock file if the holder is gone."
+            )
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, _LOCK_RETRY_MAX)
+
+
+def unlock_file(file_obj: IO[str]) -> None:
+    """Release a lock acquired with lock_file()."""
+    _clear_lock_owner(file_obj)
+    _release_lock(file_obj)
+
+
+_REPLACE_RETRY_BUDGET = 2.0
+
+
+def write_private_file(path: Path, text: str) -> None:
+    """Write `text` to `path`, readable by the owner only (0600).
+
+    These files hold API keys and tokens. `write_text()` then `chmod()` leaves the
+    file readable by everyone for a moment, so create it 0600 before any byte is
+    written (#7053). On Windows chmod only sets the read-only bit, so it is harmless.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        # os.open only applies the mode to a new file; an existing one keeps its old mode.
+        os.chmod(path, 0o600)
+        f.write(text)
+
+
+def replace_file(src: Path, dst: Path) -> None:
+    """`src.replace(dst)`, retrying briefly while Windows refuses it.
+
+    Windows denies the swap (WinError 5) while any other process has `dst` open,
+    even just to read it. Readers hold it for milliseconds, so wait them out (#6875).
+    """
+    deadline = time.monotonic() + _REPLACE_RETRY_BUDGET
+    delay = _LOCK_RETRY_INITIAL
+    while True:
+        try:
+            src.replace(dst)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, _LOCK_RETRY_MAX)
+
+
+from ._http_probe import probe_get
 
 # Configuration paths
 CONFIG_DIR = Path.home() / ".hindsight"
@@ -91,6 +240,30 @@ UI_PORT_OFFSET = 10000
 # is optional and defaults to API + UI_PORT_OFFSET when unset.
 ENV_API_PORT = "HINDSIGHT_API_PORT"
 ENV_CP_PORT = "HINDSIGHT_EMBED_CP_PORT"
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    """Read a profile .env into ``{KEY: value}``, the way dotenv does.
+
+    Skips blanks and comments, accepts ``export KEY=value``, and drops one pair
+    of matching surrounding quotes, so a hand-written ``KEY="value"`` yields
+    ``value`` rather than forwarding the quotes into a credential (#5301).
+    """
+    env: dict[str, str] = {}
+    if not path.exists():
+        return env
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[7:]
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        env[key.strip()] = value
+    return env
 
 
 @dataclass
@@ -117,7 +290,7 @@ class ProfilePaths:
     lock: Path
     log: Path
     port: int
-    ui_log: Path = None  # type: ignore[assignment]
+    ui_log: Path = None  # ty: ignore[invalid-assignment]  -- __post_init__ derives it from `log`
     ui_port: int = 0  # 0 → derive as port + UI_PORT_OFFSET
 
     def __post_init__(self):
@@ -303,7 +476,22 @@ class ProfileManager:
         # the profile carries the full documented option set as comments.
         from .env_template import render_config
 
-        config_path.write_text(render_config(config))
+        # Swap a finished file in, never truncate in place: every plugin session
+        # start re-runs `profile create --merge`, and one that read the file
+        # mid-rewrite saw it empty and wrote it back without the user's
+        # DATABASE_URL, so the next daemon start fell back to a new, empty pg0
+        # (#6485). The temp name is per-process so two writers never share one.
+        # On Windows the swap is refused while another process has the .env open;
+        # replace_file waits that out, and if it still fails the old file stays
+        # intact, so drop the temp file and let it raise.
+        temp_path = config_path.with_name(f"{config_path.name}.{os.getpid()}.tmp")
+        try:
+            # The swap keeps the temp file's mode, so the profile ends up 0600 (#7053).
+            write_private_file(temp_path, render_config(config))
+            replace_file(temp_path, config_path)
+        except OSError:
+            temp_path.unlink(missing_ok=True)
+            raise
 
         # Metadata now only tracks discovery + timestamps; the port moved to .env.
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -335,10 +523,12 @@ class ProfileManager:
         if config_path.exists():
             config_path.unlink()
 
-        # Remove lock file
-        lock_path = self._get_profiles_dir() / f"{name}.lock"
-        if lock_path.exists():
-            lock_path.unlink()
+        # Remove the lock file and the sidecar recording its holder (a crash
+        # while holding the lock leaves the sidecar behind).
+        # Same for the lock `profile create` holds while it rewrites the .env.
+        for lock_path in (self._get_profiles_dir() / f"{name}.lock", config_path.with_name(f"{config_path.name}.lock")):
+            lock_path.unlink(missing_ok=True)
+            lock_path.with_name(f"{lock_path.name}.owner").unlink(missing_ok=True)
 
         # Remove the active log and any retained rotation backups. A log that
         # cannot be removed (still held open on Windows, say) must not abort the
@@ -349,6 +539,8 @@ class ProfileManager:
                 stale_log.unlink(missing_ok=True)
             except OSError as exc:
                 logger.warning("Could not remove log %s while deleting profile '%s': %s", stale_log, name, exc)
+        # The PID the start path recorded for the profile's daemon.
+        log_path.with_suffix(".pid").unlink(missing_ok=True)
 
         # Update metadata
         metadata = self._load_metadata()
@@ -374,7 +566,7 @@ class ProfileManager:
 
         active_file = self._get_active_profile_file()
         if name:
-            active_file.write_text(name)
+            active_file.write_text(name, encoding="utf-8")
         else:
             # Clear active profile
             if active_file.exists():
@@ -388,7 +580,7 @@ class ProfileManager:
         """
         active_file = self._get_active_profile_file()
         if active_file.exists():
-            return active_file.read_text().strip()
+            return active_file.read_text(encoding="utf-8").strip()
         return ""
 
     def resolve_profile_paths(self, name: str) -> ProfilePaths:
@@ -432,23 +624,17 @@ class ProfileManager:
         """Parse a profile's .env for the API/UI port keys (no recursion into
         load_profile_config, which itself resolves paths)."""
         ov = _PortOverrides()
-        if not config_path.exists():
-            return ov
-        for line in config_path.read_text().splitlines():
-            line = line.strip()
-            if line.startswith("export "):
-                line = line[7:]
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key, value = key.strip(), value.strip()
-            try:
-                if key == ENV_API_PORT:
-                    ov.api = int(value)
-                elif key == ENV_CP_PORT:
-                    ov.ui = int(value)
-            except ValueError:
-                continue
+        env = parse_env_file(config_path)
+        try:
+            if ENV_API_PORT in env:
+                ov.api = int(env[ENV_API_PORT])
+        except ValueError:
+            pass
+        try:
+            if ENV_CP_PORT in env:
+                ov.ui = int(env[ENV_CP_PORT])
+        except ValueError:
+            pass
         return ov
 
     def _resolve_ports(self, name: str, config_path: Path, default_api: Optional[int]) -> _ResolvedPorts:
@@ -477,46 +663,17 @@ class ProfileManager:
             name: Profile name (empty string for default).
 
         Returns:
-            Dictionary of environment variable key-value pairs from the profile's .env file.
-            Also includes simple key aliases (e.g., 'idle_timeout' for 'HINDSIGHT_EMBED_DAEMON_IDLE_TIMEOUT').
+            Dictionary of environment variable key-value pairs from the profile's
+            .env file, under their own names.
+
+            This used to also inject lowercase aliases ('llm_base_url' for
+            'HINDSIGHT_API_LLM_BASE_URL', and five others). Every consumer then
+            had to strip them back out before writing a profile, and the alias
+            table was a second place a setting had to be listed to be seen at
+            all — which is how HINDSIGHT_API_LLM_BASE_URL went missing (issue
+            #4094). Callers now read the environment variable names directly.
         """
-        paths = self.resolve_profile_paths(name)
-        config = {}
-
-        if not paths.config.exists():
-            return config
-
-        # Parse .env file
-        with open(paths.config) as f:
-            for line in f:
-                line = line.strip()
-                # Skip comments and empty lines
-                if not line or line.startswith("#"):
-                    continue
-                # Handle 'export VAR=value' format
-                if line.startswith("export "):
-                    line = line[7:]
-                # Parse KEY=VALUE
-                if "=" in line:
-                    key, value = line.split("=", 1)
-                    config[key.strip()] = value.strip()
-
-        # Add simple key aliases for backward compatibility
-        # Some code checks config.get("idle_timeout") instead of the full env var name
-        key_aliases = {
-            "HINDSIGHT_API_LLM_API_KEY": "llm_api_key",
-            "HINDSIGHT_API_LLM_PROVIDER": "llm_provider",
-            "HINDSIGHT_API_LLM_MODEL": "llm_model",
-            "HINDSIGHT_API_LLM_BASE_URL": "llm_base_url",
-            "HINDSIGHT_API_LOG_LEVEL": "log_level",
-            "HINDSIGHT_EMBED_DAEMON_IDLE_TIMEOUT": "idle_timeout",
-        }
-
-        for env_key, simple_key in key_aliases.items():
-            if env_key in config and simple_key not in config:
-                config[simple_key] = config[env_key]
-
-        return config
+        return parse_env_file(self.resolve_profile_paths(name).config)
 
     def _allocate_port(self, name: str) -> int:
         """Allocate a port for a profile using hash-based strategy.
@@ -573,12 +730,8 @@ class ProfileManager:
         Returns:
             True if daemon is responding.
         """
-        try:
-            with httpx.Client() as client:
-                response = client.get(f"http://127.0.0.1:{port}/health", timeout=1)
-                return response.status_code == 200
-        except Exception:
-            return False
+        response = probe_get(f"http://127.0.0.1:{port}/health", read_timeout=1.0)
+        return response is not None and response.status_code == 200
 
     def _load_metadata(self) -> ProfileMetadata:
         """Load profile metadata from disk.
@@ -606,35 +759,51 @@ class ProfileManager:
             return ProfileMetadata()
 
     def _save_metadata(self, metadata: ProfileMetadata):
-        """Save profile metadata to disk with file locking.
+        """Save profile metadata to disk atomically.
 
         Args:
             metadata: ProfileMetadata to save.
         """
         self._ensure_directories()
 
-        # Use atomic write with temp file
+        # Write a per-process temp file, then swap it in. The temp name used to be
+        # shared and guarded by a lock on the temp file itself, but the swap ran
+        # after the lock was released: one process could swap in a temp another
+        # was still writing, and the other then failed on a missing temp file.
+        # `.replace()`, not `.rename()`: rename fails on Windows when the
+        # destination exists (WinError 183).
         metadata_file = self._get_metadata_file()
-        temp_file = metadata_file.with_suffix(".json.tmp")
-
-        with open(temp_file, "w") as f:
-            # Acquire exclusive lock (cross-platform)
-            lock_file(f)
-            try:
-                json.dump(
-                    {"version": metadata.version, "profiles": metadata.profiles},
-                    f,
-                    indent=2,
-                )
+        temp_file = metadata_file.with_name(f"{metadata_file.name}.{os.getpid()}.tmp")
+        try:
+            with open(temp_file, "w") as f:
+                json.dump({"version": metadata.version, "profiles": metadata.profiles}, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
-            finally:
-                unlock_file(f)
+            replace_file(temp_file, metadata_file)
+        except OSError:
+            temp_file.unlink(missing_ok=True)
+            raise
 
-        # Atomic replace. `.rename()` fails on Windows when the destination
-        # exists (WinError 183); `.replace()` is the cross-platform atomic
-        # rename added in Python 3.3 exactly for this pattern.
-        temp_file.replace(metadata_file)
+
+# The --profile flag value, set by cli.main(). It lives here, not in cli.py, on
+# purpose: we support running the CLI as `python -m hindsight_embed.cli` (launchd,
+# systemd, cron and container entrypoints pin a venv's python that way). In that
+# form cli.py is loaded twice — once as __main__, once as hindsight_embed.cli — so
+# a global in cli.py would be set on one copy and read from the other (#5543).
+# This module is only ever loaded once, so both sides see the same value.
+# None means no flag; an empty string explicitly selects the default profile.
+_cli_profile_override: str | None = None
+
+
+def get_cli_profile_override() -> str | None:
+    """Get the profile override from the CLI flag (--profile): empty string for default, None if unset."""
+    return _cli_profile_override
+
+
+def set_cli_profile_override(profile: str | None) -> None:
+    """Set the profile override from the CLI flag (--profile): empty string for default, None clears it."""
+    global _cli_profile_override
+    _cli_profile_override = profile
 
 
 def resolve_active_profile() -> str:
@@ -651,12 +820,11 @@ def resolve_active_profile() -> str:
     """
     # 1. Environment variable
     if env_profile := os.getenv("HINDSIGHT_EMBED_PROFILE"):
-        return env_profile
+        return "" if env_profile == "default" else env_profile
 
     # 2. CLI flag (set by caller before invoking commands)
-    from . import cli
-
-    if cli_profile := cli.get_cli_profile_override():
+    cli_profile = get_cli_profile_override()
+    if cli_profile is not None:
         return cli_profile
 
     # 3. Active profile file

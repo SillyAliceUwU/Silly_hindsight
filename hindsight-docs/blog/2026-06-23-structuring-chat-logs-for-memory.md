@@ -3,7 +3,7 @@ title: "Structuring Chat Logs for Agent Memory"
 authors: [dcbouius]
 slug: "2026/06/23/structuring-chat-logs"
 date: 2026-06-23T12:00
-tags: [hindsight, memory, retain, conversations, chat, best-practices]
+tags: [hindsight, memory, retain, conversations, chat, best-practices, tutorial]
 description: "The shape of your chat logs decides your agent's memory quality. Retain whole conversations, label who is speaking, set context, and anchor in time."
 image: /img/blog/structuring-chat-logs.png
 hide_table_of_contents: true
@@ -178,4 +178,4 @@ You don't need to pre-summarize, pre-chunk, or hand-extract facts. Hindsight doe
 - **Retain API:** [Ingesting conversations and the full parameter list](/developer/api/retain)
 - **How retain works:** [Fact extraction, entity resolution, and the world vs. experience split](/developer/retain)
 - **Recall:** [Retrieving memories, including tag filtering](/developer/api/recall)
-- **Try it:** [Hindsight Cloud](https://ui.hindsight.vectorize.io/signup) or [self-host with one Docker command](https://hindsight.vectorize.io/developer/installation)
+- **Try it:** [Hindsight Cloud](https://ui.hindsight.ai) or [self-host with one Docker command](https://hindsight.ai/oss/developer/installation)

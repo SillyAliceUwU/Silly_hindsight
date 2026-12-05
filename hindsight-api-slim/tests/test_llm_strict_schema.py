@@ -23,6 +23,8 @@ reads the same retain-scoped field rather than the global flag, keeping the batc
 and streaming paths in agreement.
 """
 
+from hindsight_api.engine.response_models import LLMCallResult, TokenUsage
+import dataclasses
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -34,10 +36,18 @@ from hindsight_api.config import (
     ENV_LLM_STRICT_SCHEMA_CONSOLIDATION,
     ENV_LLM_STRICT_SCHEMA_REFLECT,
     ENV_LLM_STRICT_SCHEMA_RETAIN,
+    ENV_LLM_OPENAI_COMPATIBLE_ENFORCE_SCHEMA,
+    ENV_LLM_OPENAI_COMPATIBLE_JSON_MODE,
+    ENV_RETAIN_LLM_OPENAI_COMPATIBLE_JSON_MODE,
     HindsightConfig,
 )
 from hindsight_api.engine.llm_wrapper import LLMProvider
 from hindsight_api.engine.providers.openai_compatible_llm import OpenAICompatibleLLM
+from hindsight_api.engine.structured_output import provider_json_schema
+
+
+# These tests assert the default json_object behaviour, not a job's JSON-mode override.
+pytestmark = pytest.mark.usefixtures("default_json_mode")
 
 
 class _Resp(BaseModel):
@@ -45,18 +55,16 @@ class _Resp(BaseModel):
 
 
 def _config_with(strict: bool) -> object:
-    """A config proxy that overrides only llm_strict_schema (avoids recursion)."""
-    from hindsight_api.config import get_config
+    """A real config overriding only llm_strict_schema.
 
-    real = get_config()
+    Delegating to ``get_config()`` used to work by accident: the retain path read
+    bank-configurable fields through getattr defaults, so the StaticConfigProxy
+    guard was swallowed. It now reads them directly, so the test needs the raw
+    resolved config rather than the global proxy.
+    """
+    from hindsight_api.config import _get_raw_config
 
-    class _Cfg:
-        llm_strict_schema = strict
-
-        def __getattr__(self, name):
-            return getattr(real, name)
-
-    return _Cfg()
+    return dataclasses.replace(_get_raw_config(), llm_strict_schema=strict)
 
 
 # --------------------------------------------------------------------------- #
@@ -226,6 +234,110 @@ async def test_openai_soft_uses_json_object():
     assert rf is not None and rf["type"] == "json_object"
 
 
+@pytest.mark.parametrize(
+    "provider,override,expected",
+    [
+        ("openai", None, True),
+        ("lmstudio", None, False),
+        ("openai", False, False),  # local server behind provider=openai (#4935)
+        ("lmstudio", True, True),
+        ("zai", None, False),  # json_object mode deletes the token "json" from the text (#5175)
+    ],
+)
+@pytest.mark.asyncio
+async def test_openai_compatible_json_mode_picks_soft_path(provider, override, expected):
+    """json_object is sent only when the backend honours it; otherwise the schema rides in the prompt alone."""
+    from hindsight_api.config import _get_raw_config
+
+    cfg = dataclasses.replace(_get_raw_config(), llm_openai_compatible_json_mode=override)
+    llm = OpenAICompatibleLLM(
+        provider=provider, api_key="test-key", base_url="https://example.test/v1", model="local-model"
+    )
+    create = AsyncMock(return_value=_openai_response())
+    llm._client.chat.completions.create = create
+    with (
+        patch("hindsight_api.config.get_config", lambda: cfg),
+        patch("hindsight_api.engine.providers.openai_compatible_llm.get_metrics_collector"),
+    ):
+        await llm.call(
+            messages=[{"role": "user", "content": "Return whether this worked."}],
+            response_format=_Resp,
+            max_retries=0,
+        )
+    kwargs = create.call_args.kwargs
+    assert ("response_format" in kwargs) is expected
+    assert "shaped as this JSON Schema describes" in kwargs["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("enforce,expected_type", [(False, "json_object"), (True, "json_schema")])
+@pytest.mark.asyncio
+async def test_openai_compatible_soft_path_can_enforce_the_schema(enforce, expected_type):
+    """With enforcement on, the soft path sends the schema as-is (not strict) instead of json_object, and in the prompt."""
+    from hindsight_api.config import _get_raw_config
+
+    cfg = dataclasses.replace(_get_raw_config(), llm_openai_compatible_enforce_schema=enforce)
+    llm = OpenAICompatibleLLM(provider="openai", api_key="test-key", base_url="https://example.test/v1", model="m")
+    create = AsyncMock(return_value=_openai_response())
+    llm._client.chat.completions.create = create
+    with (
+        patch("hindsight_api.config.get_config", lambda: cfg),
+        patch("hindsight_api.engine.providers.openai_compatible_llm.get_metrics_collector"),
+    ):
+        await llm.call(messages=[{"role": "user", "content": "Did it work?"}], response_format=_Resp, max_retries=0)
+    rf = create.call_args.kwargs["response_format"]
+    assert rf["type"] == expected_type
+    # The prompt carries the schema either way: a grammar forces only the required fields.
+    assert "shaped as this JSON Schema describes" in create.call_args.kwargs["messages"][0]["content"]
+    if enforce:
+        assert rf["json_schema"]["strict"] is False
+        assert rf["json_schema"]["schema"] == provider_json_schema(_Resp)
+
+
+@pytest.mark.parametrize(
+    "scope,expected_type,schema_in_prompt",
+    [
+        ("retain_extract_facts", None, True),  # retain writes freely, schema in the prompt
+        ("consolidation", "json_schema", True),  # everything else stays enforced
+    ],
+)
+@pytest.mark.asyncio
+async def test_retain_json_mode_override_beats_enforcement(scope, expected_type, schema_in_prompt):
+    """Retain's json-mode off wins over the global enforcement, for retain only."""
+    from hindsight_api.config import _get_raw_config
+
+    cfg = dataclasses.replace(
+        _get_raw_config(), llm_openai_compatible_enforce_schema=True, retain_llm_openai_compatible_json_mode=False
+    )
+    llm = OpenAICompatibleLLM(provider="openai", api_key="test-key", base_url="https://example.test/v1", model="m")
+    create = AsyncMock(return_value=_openai_response())
+    llm._client.chat.completions.create = create
+    with (
+        patch("hindsight_api.config.get_config", lambda: cfg),
+        patch("hindsight_api.engine.providers.openai_compatible_llm.get_metrics_collector"),
+    ):
+        await llm.call(
+            messages=[{"role": "user", "content": "Did it work?"}], response_format=_Resp, scope=scope, max_retries=0
+        )
+    kwargs = create.call_args.kwargs
+    assert (kwargs.get("response_format") or {}).get("type") == expected_type
+    assert ("shaped as this JSON Schema describes" in kwargs["messages"][0]["content"]) is schema_in_prompt
+
+
+def test_openai_compatible_json_mode_env(monkeypatch):
+    monkeypatch.delenv(ENV_LLM_OPENAI_COMPATIBLE_JSON_MODE, raising=False)
+    assert HindsightConfig.from_env().llm_openai_compatible_json_mode is None
+    monkeypatch.setenv(ENV_LLM_OPENAI_COMPATIBLE_JSON_MODE, "false")
+    assert HindsightConfig.from_env().llm_openai_compatible_json_mode is False
+    monkeypatch.delenv(ENV_LLM_OPENAI_COMPATIBLE_ENFORCE_SCHEMA, raising=False)
+    assert HindsightConfig.from_env().llm_openai_compatible_enforce_schema is False
+    monkeypatch.setenv(ENV_LLM_OPENAI_COMPATIBLE_ENFORCE_SCHEMA, "true")
+    assert HindsightConfig.from_env().llm_openai_compatible_enforce_schema is True
+    monkeypatch.delenv(ENV_RETAIN_LLM_OPENAI_COMPATIBLE_JSON_MODE, raising=False)
+    assert HindsightConfig.from_env().retain_llm_openai_compatible_json_mode is None
+    monkeypatch.setenv(ENV_RETAIN_LLM_OPENAI_COMPATIBLE_JSON_MODE, "false")
+    assert HindsightConfig.from_env().retain_llm_openai_compatible_json_mode is False
+
+
 # --------------------------------------------------------------------------- #
 # litellm: strict_schema -> response_format strict flag
 # --------------------------------------------------------------------------- #
@@ -271,7 +383,10 @@ def test_batch_request_body_strict_follows_retain_config(strict):
     """
     from hindsight_api.engine.retain.fact_extraction import _build_request_body
 
-    llm_config = SimpleNamespace(model="gpt-4o-mini", provider="openai", _provider_impl=SimpleNamespace())
+    # The batch impl that serves the batch — since #3649 this is what
+    # _build_request_body reads model/provider/service tier off, rather than the
+    # wrapper, so that they match the account the batch is submitted to.
+    batch_impl = SimpleNamespace(model="gpt-4o-mini", provider="openai", openai_service_tier=None)
     config = SimpleNamespace(
         retain_max_completion_tokens=None,
         # Global deliberately set opposite to the retain override: if the batch path
@@ -280,10 +395,8 @@ def test_batch_request_body_strict_follows_retain_config(strict):
         llm_strict_schema_retain=strict,
         llm_temperature_retain=None,
     )
-    # provider != "openai" service-tier branch skipped via _provider_impl without attr
-    llm_config._provider_impl.openai_service_tier = None
 
-    body = _build_request_body(llm_config, config, "system prompt", "user message", _Resp)
+    body = _build_request_body(batch_impl, config, "system prompt", "user message", _Resp)
     assert body["response_format"]["json_schema"]["strict"] is strict
 
 
@@ -298,22 +411,23 @@ def _retain_config(strict_retain: bool):
     A bank-resolved config, not the global one -- retain_extraction_mode and friends
     are bank-configurable and raise if read off global config.
     """
-    from hindsight_api.config import HindsightConfig
+    from hindsight_api.config import _get_raw_config
 
-    cfg = MagicMock(spec=HindsightConfig)
-    cfg.retain_llm_max_retries = 1
-    cfg.llm_max_retries = 1
-    cfg.retain_llm_initial_backoff = 0.0
-    cfg.llm_initial_backoff = 0.0
-    cfg.retain_llm_max_backoff = 0.0
-    cfg.llm_max_backoff = 0.0
-    cfg.retain_max_completion_tokens = 8192
-    cfg.retain_extraction_mode = "concise"
-    cfg.retain_extract_causal_links = False
-    cfg.retain_mission = None
-    cfg.llm_temperature_retain = 0.1
-    cfg.llm_strict_schema_retain = strict_retain
-    return cfg
+    return dataclasses.replace(
+        _get_raw_config(),
+        retain_llm_max_retries=1,
+        llm_max_retries=1,
+        retain_llm_initial_backoff=0.0,
+        llm_initial_backoff=0.0,
+        retain_llm_max_backoff=0.0,
+        llm_max_backoff=0.0,
+        retain_max_completion_tokens=8192,
+        retain_extraction_mode="concise",
+        retain_extract_causal_links=False,
+        retain_mission=None,
+        llm_temperature_retain=0.1,
+        llm_strict_schema_retain=strict_retain,
+    )
 
 
 @pytest.mark.asyncio
@@ -329,10 +443,8 @@ async def test_retain_chunk_extraction_threads_retain_flag(strict):
 
     llm_config = MagicMock(spec=LLMProvider)
     llm_config.provider = "mock"
-    llm_config._provider_impl = SimpleNamespace(supports_prompt_caching=lambda: False)
-    token_usage = MagicMock()
-    token_usage.__add__ = lambda self, other: self
-    llm_config.call = AsyncMock(return_value=({"facts": []}, token_usage))
+    token_usage = TokenUsage()
+    llm_config.call = AsyncMock(return_value=LLMCallResult(content={"facts": []}, usage=token_usage))
 
     await _extract_facts_from_chunk(
         chunk="some text",
@@ -354,11 +466,13 @@ async def test_reflect_structured_output_threads_reflect_flag(strict):
 
     llm_config = MagicMock(spec=LLMProvider)
     llm_config.provider = "mock"
-    llm_config.call = AsyncMock(return_value=({"answer": "x"}, MagicMock()))
+    llm_config.call = AsyncMock(return_value=LLMCallResult(content={"answer": "x"}, usage=TokenUsage()))
 
     with patch(
         "hindsight_api.engine.reflect.agent.get_config",
-        lambda: SimpleNamespace(llm_strict_schema_reflect=strict),
+        # The structured pass also reads llm_temperature_reflect to decide whether to
+        # send a temperature at all, so the stub must carry it.
+        lambda: SimpleNamespace(llm_strict_schema_reflect=strict, llm_temperature_reflect=0.9),
     ):
         await _generate_structured_output(
             answer="the answer",

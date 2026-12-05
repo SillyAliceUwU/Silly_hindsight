@@ -20,6 +20,9 @@ wheels/
 
 # Node
 node_modules/
+# Without this, the pattern above matches directories only — a node_modules SYMLINK (what you get
+# pointing a scratch worktree at an installed one) is a file, slips past it, and can be committed.
+node_modules
 
 # Environment variables and local config
 .env
@@ -58,6 +61,7 @@ hindsight-dev/benchmarks/locomo/results/
 hindsight-dev/benchmarks/longmemeval/results/
 hindsight-dev/benchmarks/consolidation/results/
 hindsight-dev/benchmarks/perf/results/
+hindsight-dev/benchmarks/results/
 benchmarks/results/
 hindsight-cli/target
 hindsight-clients/rust/target

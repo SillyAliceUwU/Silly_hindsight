@@ -16,10 +16,11 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from ....config import get_config
+from ...document_history import note_observations_removed
 from ..base import StoredMemory
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -54,6 +55,7 @@ async def insert_facts(
     # Imported here: `retain` reaches back into the engine for `fq_table`, so a
     # module-level import would close the cycle once the engine imports this store.
     from ...retain.fact_extraction import _sanitize_text
+    from ...retain.types import embedding_to_pgvector
 
     # Prepare data for batch insert
     fact_texts = []
@@ -70,11 +72,13 @@ async def insert_facts(
     tags_list = []
     observation_scopes_list = []
     text_signals_list = []
+    attachment_ids_list = []
 
     for fact in facts:
         fact_texts.append(_sanitize_text(fact.fact_text))
-        # Convert embedding to string for asyncpg vector type
-        embeddings.append(str(fact.embedding))
+        # Convert embedding to the pgvector literal asyncpg binds to `vector`. Retain
+        # carries it packed (`array("f")`), whose `str()` is a repr, not a literal.
+        embeddings.append(embedding_to_pgvector(fact.embedding))
         # event_date: Use occurred_start if available, otherwise use mentioned_at
         # This maintains backward compatibility while handling None occurred_start
         event_dates.append(fact.occurred_start if fact.occurred_start is not None else fact.mentioned_at)
@@ -108,6 +112,10 @@ async def insert_facts(
             except (ValueError, AttributeError):
                 pass
         text_signals_list.append(" ".join(signal_parts) if signal_parts else None)
+        # Short ids of the attachments this fact was drawn from, as the extractor
+        # attributed them. Empty for a fact stated in the prose — which is most of
+        # them, and the reason this is per fact rather than per chunk.
+        attachment_ids_list.append(json.dumps(list(dict.fromkeys(fact.attachment_ids))))
 
     # Batch insert all facts — delegates to DataAccessOps which handles
     # unnest (PG) vs row-by-row (Oracle) transparently.
@@ -130,6 +138,7 @@ async def insert_facts(
         tags_list,
         observation_scopes_list,
         text_signals_list,
+        attachment_ids_list,
         text_search_extension=config.text_search_extension,
     )
 
@@ -174,7 +183,9 @@ async def observations_for_sources(
     ops,
     fq_table: Callable[[str], str],
     bank_id: str,
-    unit_ids: list[str | uuid.UUID],
+    # `Sequence`, not `list`: a list is invariant, so neither `list[str]` nor `list[UUID]` --
+    # what the two callers hold -- is a `list[str | UUID]`. Nothing here mutates it.
+    unit_ids: Sequence[str | uuid.UUID],
 ) -> list[StoredMemory]:
     """Observations consolidated from any of ``unit_ids``.
 
@@ -235,7 +246,8 @@ async def delete_stale_observations(
     ops,
     fq_table: Callable[[str], str],
     bank_id: str,
-    fact_ids: list[str | uuid.UUID],
+    fact_ids: Sequence[str | uuid.UUID],
+    also_lock: Sequence[uuid.UUID] = (),
 ) -> int:
     """Delete observations whose source memories are about to be removed.
 
@@ -255,18 +267,23 @@ async def delete_stale_observations(
     Must be called within an active transaction, before the source memories
     are deleted.
 
+    ``also_lock`` are rows the caller writes next (a tag update's own units, #6653): they join
+    the one id-ordered lock pass below, so the caller never takes a lock outside that order.
+
     Returns the number of observations deleted.
     """
-    if not fact_ids:
+    if not fact_ids and not also_lock:
         return 0
 
     fact_uuids = [uuid.UUID(str(fid)) if not isinstance(fid, uuid.UUID) else fid for fid in fact_ids]
 
-    affected_obs = await observations_for_sources(
-        conn=conn, ops=ops, fq_table=fq_table, bank_id=bank_id, unit_ids=fact_uuids
+    affected_obs = (
+        await observations_for_sources(conn=conn, ops=ops, fq_table=fq_table, bank_id=bank_id, unit_ids=fact_uuids)
+        if fact_uuids
+        else []
     )
-    if not affected_obs:
-        return 0
+    # The rows go for good below; the change history keeps their ids (#5638).
+    note_observations_removed({obs.unit_id: list(obs.source_memory_ids) for obs in affected_obs}, fact_uuids)
 
     deleted_set = {str(uid) for uid in fact_uuids}
     obs_ids = [uuid.UUID(obs.unit_id) for obs in affected_obs]
@@ -277,6 +294,32 @@ async def delete_stale_observations(
             if src_str not in deleted_set and src_str not in seen_remaining:
                 remaining_source_ids.append(uuid.UUID(src_str))
                 seen_remaining.add(src_str)
+
+    # Lock every row this sweep touches — the outgoing facts, the observations and their
+    # surviving co-sources, which belong to OTHER documents, plus the caller's `also_lock`
+    # rows — in one id order before writing any of them. Two sweeps over a shared observation otherwise each hold rows the other
+    # writes next and deadlock (#4251). The engine's delete, edit and invalidate paths, which
+    # write their facts first, therefore also sweep before that write, so their locks are
+    # taken in this order too.
+    # The facts only need a writer lock here: their keys are unchanged until the
+    # caller's later delete. FOR UPDATE also blocks the relinker's FOR KEY SHARE
+    # parent locks while it holds graph_maintenance_queue rows that our caller
+    # next enqueues, forming a cross-table deadlock. NO KEY UPDATE still excludes
+    # concurrent sweeps and consolidation's FOR SHARE, but lets those FK guards
+    # finish; actual DELETEs acquire the stronger lock when they remove a row.
+    # In sorted groups of 1,000, each above the one before, so the order holds across them:
+    # Oracle expands `= ANY` into an IN list, which caps at 1,000 (ORA-01795), and a tag
+    # update's own units are every unit of the document.
+    to_lock = sorted({*fact_uuids, *also_lock, *obs_ids, *remaining_source_ids})
+    for start in range(0, len(to_lock), 1000):
+        await conn.fetch(
+            f"SELECT id FROM {fq_table('memory_units')} WHERE bank_id = $1 AND id = ANY($2::uuid[]) "
+            "ORDER BY id FOR NO KEY UPDATE",
+            bank_id,
+            to_lock[start : start + 1000],
+        )
+    if not obs_ids:
+        return 0
 
     await conn.execute(
         f"DELETE FROM {fq_table('memory_units')} WHERE id = ANY($1::uuid[])",
@@ -293,6 +336,8 @@ async def delete_stale_observations(
     )
 
     if remaining_source_ids:
+        # Requeue: consolidation bookkeeping, so `updated_at` is deliberately not
+        # stamped (see META_UPDATED_AT in ..base) — nothing about these facts changed.
         await conn.execute(
             f"""
             UPDATE {fq_table("memory_units")}
@@ -398,7 +443,7 @@ async def invalidate_memory(*, conn, fq_table, bank_id: str, unit_id: str, reaso
     # Causal edges are retain-time extraction output the FK cascade would destroy for good —
     # unlike temporal/semantic links they can't be recomputed, so snapshot their descriptors onto
     # the archive row and revert rematerializes them (#2864).
-    from ...retain.link_utils import snapshot_causal_links
+    from .links import snapshot_causal_links
 
     causal_links = await snapshot_causal_links(conn, bank_id, str(unit_id))
     inserted = await conn.fetchval(
@@ -413,14 +458,19 @@ async def invalidate_memory(*, conn, fq_table, bank_id: str, unit_id: str, reaso
     )
     if inserted is None:
         return False
-    # The cascade prunes `unit_entities` and `memory_links` with the row.
+    # Links in lock order (see delete_unit_links) — after the causal snapshot above reads them.
+    from .graph import _ops_for
+
+    await _ops_for(conn).delete_unit_links(conn, fq_table("memory_links"), bank_id, [str(unit_id)])
+    # The cascade prunes `unit_entities` with the row.
     await conn.execute(f"DELETE FROM {mu} WHERE id = $1 AND bank_id = $2", str(unit_id), bank_id)
     return True
 
 
 async def set_invalidation_reason(*, conn, fq_table, bank_id: str, unit_id: str, reason: str | None) -> None:
     await conn.execute(
-        f"UPDATE {fq_table('invalidated_memory_units')} SET invalidation_reason = $3 WHERE id = $1 AND bank_id = $2",
+        f"UPDATE {fq_table('invalidated_memory_units')} SET invalidation_reason = $3, updated_at = now() "
+        f"WHERE id = $1 AND bank_id = $2",
         str(unit_id),
         bank_id,
         reason,
@@ -459,28 +509,32 @@ async def restore_memory(*, conn, fq_table, bank_id: str, unit_id: str) -> Store
         )
     # Re-consolidate from scratch; links are rebuilt by graph maintenance.
     await conn.execute(
-        f"UPDATE {mu} SET consolidated_at = NULL, consolidation_failed_at = NULL, updated_at = now() "
+        f"UPDATE {mu} SET consolidated_at = NULL, consolidation_failed_at = NULL, "
+        f"consolidation_outage_failures = NULL, consolidation_outage_at = NULL, updated_at = now() "
         f"WHERE id = $1 AND bank_id = $2",
         str(unit_id),
         bank_id,
     )
+    from .graph import _ops_for
+
     # Restore the entity postings for entities that still exist — some may have
-    # been swept as orphans while the memory was archived.
+    # been swept as orphans while the memory was archived — and give each one
+    # back the mention invalidation took from it (#4291). One call: the credit
+    # has to follow the postings actually written, so the two cannot be decided
+    # separately.
     if arch_row["entity_ids"]:
-        await conn.execute(
-            f"INSERT INTO {ue} (unit_id, entity_id) "
-            f"SELECT $1, eid FROM unnest($2::uuid[]) AS eid "
-            f"WHERE EXISTS (SELECT 1 FROM {ent} e WHERE e.id = eid AND e.bank_id = $3) "
-            f"ON CONFLICT DO NOTHING",
+        await _ops_for(conn).restore_entity_postings(
+            conn,
+            ue,
+            ent,
+            bank_id,
             str(unit_id),
             arch_row["entity_ids"],
-            bank_id,
         )
     # Rematerialize the causal edges parked at invalidation (#2864). Edges whose peer is still
     # archived or permanently deleted are skipped — the peer keeps its own copy and recreates the
     # edge when it reverts, so the restore is order-independent and idempotent.
-    from ...retain.link_utils import rematerialize_causal_links
-    from .graph import _ops_for
+    from .links import rematerialize_causal_links
 
     causal_json = await conn.fetchval(
         f"SELECT causal_links FROM {arch} WHERE id = $1 AND bank_id = $2", str(unit_id), bank_id
@@ -489,16 +543,17 @@ async def restore_memory(*, conn, fq_table, bank_id: str, unit_id: str) -> Store
         await rematerialize_causal_links(conn, bank_id, conn.parse_json(causal_json) or [], ops=_ops_for(conn))
     # Invalidation cascaded away this unit's derived outgoing links; queue it so graph maintenance
     # rebuilds them (the drain only touches queued units — it never scans for missing adjacency).
-    await _ops_for(conn).enqueue_graph_maintenance(
-        conn, fq_table("graph_maintenance_queue"), bank_id, [uuid.UUID(str(unit_id))]
-    )
+    from .graph import enqueue_graph_maintenance_at_commit
+
+    await enqueue_graph_maintenance_at_commit(conn, fq_table, bank_id, [uuid.UUID(str(unit_id))])
     await conn.execute(f"DELETE FROM {arch} WHERE id = $1 AND bank_id = $2", str(unit_id), bank_id)
     return _archived_stored(arch_row)
 
 
 async def set_memory_embedding(*, conn, fq_table, bank_id: str, unit_id: str, embedding) -> None:
     await conn.execute(
-        f"UPDATE {fq_table('memory_units')} SET embedding = $3::vector WHERE id = $1 AND bank_id = $2",
+        f"UPDATE {fq_table('memory_units')} SET embedding = $3::vector, updated_at = now() "
+        f"WHERE id = $1 AND bank_id = $2",
         str(unit_id),
         bank_id,
         embedding,
@@ -523,11 +578,11 @@ async def apply_edit(
     event_date,
     mentioned_at,
     entity_ids: list[str] | None,
+    embedding=None,
 ) -> None:
-    # `entity_ids` and `mentioned_at` are unused here: the entity postings are
-    # re-linked into `unit_entities` by the caller, and an edit does not move the
-    # mention time. Both are on the signature for a store that carries entities on
-    # the memory and rebuilds it wholesale.
+    # `entity_ids` is unused here: the entity postings are re-linked into
+    # `unit_entities` by the caller. It is on the signature for a store that carries
+    # entities on the memory and rebuilds it wholesale.
     from ...causal_links import CAUSAL_LINK_TYPES
     from ...db.ops_postgresql import pg_search_vector_expr
 
@@ -540,16 +595,17 @@ async def apply_edit(
     # Reference the bind parameters, not the columns: PostgreSQL evaluates the
     # UPDATE's RHS before the sibling SET assignments land, so a column reference
     # would see the pre-edit values.
-    sv_expr = pg_search_vector_expr(get_config(), text_col="$3", context_col="$4")
+    # PostgreSQL only: on Oracle search_vector is a CLOB kept by Oracle's own text index, and the
+    # ``::regconfig`` cast would reach it as an unbound ``:REGCONFIG`` placeholder (DPY-4010) — the
+    # same guard as ``observation_search_vector_expr`` in pg/consolidation.py (#3021).
+    from ...schema import _is_oracle
+
+    sv_expr = None if _is_oracle() else pg_search_vector_expr(get_config(), text_col="$3", context_col="$4")
     sv_clause = f", search_vector = {sv_expr}" if sv_expr else ""
-    await conn.execute(
-        f"""
-        UPDATE {mu}
-        SET text = $3, context = $4, fact_type = $5, occurred_start = $6, occurred_end = $7,
-            event_date = $8, consolidated_at = NULL, consolidation_failed_at = NULL,
-            edited_at = now(), updated_at = now(){sv_clause}
-        WHERE id = $1 AND bank_id = $2
-        """,
+    # The re-embedded vector rides the edit's own UPDATE. It describes the text being written by
+    # this statement, so writing it here is what keeps the two from ever disagreeing — and it
+    # spares a store whose write is not a row update a second write of this row.
+    params: list = [
         str(unit_id),
         bank_id,
         text,
@@ -558,14 +614,29 @@ async def apply_edit(
         occurred_start,
         occurred_end,
         event_date,
+        mentioned_at,
+    ]
+    embedding_clause = ""
+    if embedding is not None:
+        params.append(embedding)
+        embedding_clause = f", embedding = ${len(params)}::vector"
+    await conn.execute(
+        f"""
+        UPDATE {mu}
+        SET text = $3, context = $4, fact_type = $5, occurred_start = $6, occurred_end = $7,
+            event_date = $8, mentioned_at = $9, consolidated_at = NULL, consolidation_failed_at = NULL,
+            consolidation_outage_failures = NULL, consolidation_outage_at = NULL,
+            edited_at = now(), updated_at = now(){sv_clause}{embedding_clause}
+        WHERE id = $1 AND bank_id = $2
+        """,
+        *params,
     )
     # Drop only the DERIVED links — graph maintenance recomputes temporal/semantic. Causal edges
     # are retain-time extraction output that nothing recreates, so an edit preserves them (#2864).
-    await conn.execute(
-        f"DELETE FROM {ml} WHERE (from_unit_id = $1 OR to_unit_id = $1) AND NOT (link_type = ANY($2::text[]))",
-        str(unit_id),
-        list(CAUSAL_LINK_TYPES),
-    )
+    # In lock order, like every other link delete (see delete_unit_links).
+    from .graph import _ops_for
+
+    await _ops_for(conn).delete_unit_links(conn, ml, bank_id, [str(unit_id)], keep_link_types=list(CAUSAL_LINK_TYPES))
 
 
 __all__ = [

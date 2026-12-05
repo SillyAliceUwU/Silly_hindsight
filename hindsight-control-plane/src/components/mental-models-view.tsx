@@ -5,20 +5,13 @@ import { useTranslations } from "next-intl";
 import { client, type TagGroup, type TagsMatch } from "@/lib/api";
 import { formatAbsoluteDateTime, formatRelativeTime } from "@/lib/relative-time";
 import { CompactMarkdown } from "./compact-markdown";
+import { downloadMarkdown, mentalModelDownload, printPage } from "@/lib/page-download";
 import { useBank } from "@/lib/bank-context";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { FactType, FactTypeCheckboxGroup } from "@/components/fact-type-filter";
 import { toast } from "sonner";
 import { Card, CardContent } from "@/components/ui/card";
 import {
@@ -43,8 +36,10 @@ import {
   Plus,
   Sparkles,
   Trash2,
+  Download,
   Eraser,
   RefreshCw,
+  RotateCcw,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -54,7 +49,6 @@ import {
   Pencil,
   FolderOpen,
   FileText,
-  Clock,
 } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import {
@@ -65,11 +59,21 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { MentalModelDetailModal } from "./mental-model-detail-modal";
-import { ResponseSchemaField } from "./response-schema-field";
 import { TagFilterInput } from "./tag-filter-input";
-import { CronSchedulePreview } from "./cron-schedule-preview";
+import {
+  MentalModelTriggerFields,
+  triggerFormFromTrigger,
+  triggerFromForm,
+} from "./mental-model-trigger-fields";
 import { NextRefresh } from "./next-refresh";
+import { StalenessBadge } from "./staleness-badge";
+import { useRefreshAttempts, type RefreshAttempt } from "@/lib/use-refresh-attempts";
+import { FreshnessLine } from "./freshness-line";
 import { TagChip } from "@/components/ui/facet-chip";
+
+// How often the in-flight refreshes are re-read. A retry gap is 60s by default,
+// so this is fast enough to see one open and close without polling per row.
+const MENTAL_MODEL_POLL_MS = 12000;
 
 interface ReflectResponseBasedOnFact {
   id: string;
@@ -95,6 +99,8 @@ interface MentalModel {
     mode?: "full" | "delta";
     refresh_after_consolidation: boolean;
     refresh_cron?: string | null;
+    full_refresh_cron?: string | null;
+    min_refresh_interval_seconds?: number | null;
     fact_types?: Array<"world" | "experience" | "observation">;
     exclude_mental_models?: boolean;
     exclude_mental_model_ids?: string[];
@@ -103,10 +109,20 @@ interface MentalModel {
     include_chunks?: boolean;
     recall_max_tokens?: number;
     recall_chunks_max_tokens?: number;
+    reflect_search_observations_max_tokens?: number;
+    reflect_search_observations_include_entities?: boolean;
     response_schema?: Record<string, unknown>;
     keep_trace?: boolean;
   };
   last_refreshed_at: string;
+  /** Newest in-scope memory this model has read. Staleness compares against this. */
+  last_memory_seen_at: string | null;
+  /** Whether a memory in this model's own scope has been written since it last read them. */
+  is_stale?: boolean | null;
+  /** When the last refresh failed, or null when it succeeded. Set = automatic refreshes paused. */
+  last_refresh_failed_at?: string | null;
+  /** When a refresh last ran in full mode. */
+  last_full_refreshed_at?: string | null;
   created_at: string;
   reflect_response?: ReflectResponse;
 }
@@ -115,6 +131,7 @@ type ViewMode = "dashboard" | "files";
 
 export function MentalModelsView() {
   const t = useTranslations("mentalModels");
+  const tDetail = useTranslations("mentalModelDetailModal");
   const { currentBank } = useBank();
   const [mentalModels, setMentalModels] = useState<MentalModel[]>([]);
   const [loading, setLoading] = useState(false);
@@ -128,6 +145,8 @@ export function MentalModelsView() {
   const [filesSelectedId, setFilesSelectedId] = useState<string | null>(null);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [tagsMatch, setTagsMatch] = useState<"any" | "all">("any");
+  // Off by default: pages are mental models too, and are listed unless hidden.
+  const [hidePages, setHidePages] = useState(false);
   const [showUpdateDialog, setShowUpdateDialog] = useState(false);
   const [mentalModelToUpdate, setMentalModelToUpdate] = useState<MentalModel | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{
@@ -148,8 +167,8 @@ export function MentalModelsView() {
     return (
       m.id.toLowerCase().includes(query) ||
       m.name.toLowerCase().includes(query) ||
-      m.source_query.toLowerCase().includes(query) ||
-      m.content.toLowerCase().includes(query)
+      (m.source_query?.toLowerCase().includes(query) ?? false) ||
+      (m.content?.toLowerCase().includes(query) ?? false)
     );
   });
 
@@ -158,21 +177,16 @@ export function MentalModelsView() {
 
     setLoading(true);
     try {
-      // The API caps each response at PAGE_SIZE, so page through until a short
-      // page is returned to load every mental model for this bank.
-      const PAGE_SIZE = 100;
-      const all: MentalModel[] = [];
-      for (let offset = 0; ; offset += PAGE_SIZE) {
-        const page = await client.listMentalModels(currentBank, {
-          tags: selectedTags.length > 0 ? selectedTags : undefined,
-          tagsMatch: selectedTags.length > 0 ? tagsMatch : undefined,
-          limit: PAGE_SIZE,
-          offset,
-        });
-        const items = page.items || [];
-        all.push(...items);
-        if (items.length < PAGE_SIZE) break;
-      }
+      // The API caps each response, so page through to the reported total.
+      // detail=content is explicit: the list endpoint defaults to metadata, and
+      // this view renders the content preview, source query and trigger, and
+      // seeds the update dialog from the listed row.
+      const all = await client.listAllMentalModels(currentBank, {
+        tags: selectedTags.length > 0 ? selectedTags : undefined,
+        tagsMatch: selectedTags.length > 0 ? tagsMatch : undefined,
+        detail: "content",
+        excludePages: hidePages,
+      });
       setMentalModels(all);
     } catch (error) {
       console.error("Error loading mental models:", error);
@@ -183,12 +197,19 @@ export function MentalModelsView() {
 
   const [refreshingIds, setRefreshingIds] = useState<Set<string>>(new Set());
 
-  const handleRowRefresh = async (m: MentalModel) => {
+  // Refreshes still in flight, so a model the worker is still retrying is not
+  // reported as paused (#4532). Polled on the same cadence the list uses.
+  const refreshAttempts = useRefreshAttempts(currentBank, MENTAL_MODEL_POLL_MS);
+
+  // A full refresh costs a whole rewrite, so it is confirmed first.
+  const [fullRefreshTarget, setFullRefreshTarget] = useState<MentalModel | null>(null);
+
+  const handleRowRefresh = async (m: MentalModel, mode?: "full") => {
     if (!currentBank) return;
     const originalAt = m.last_refreshed_at;
     setRefreshingIds((prev) => new Set(prev).add(m.id));
     try {
-      await client.refreshMentalModel(currentBank, m.id);
+      await client.refreshMentalModel(currentBank, m.id, mode ? { mode } : undefined);
       const maxAttempts = 120;
       for (let i = 0; i < maxAttempts; i++) {
         await new Promise((r) => setTimeout(r, 1000));
@@ -236,7 +257,7 @@ export function MentalModelsView() {
       const updated = await client.clearMentalModel(currentBank, clearTarget.id);
       setMentalModels((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
       if (selectedMentalModel?.id === updated.id) setSelectedMentalModel(updated);
-      toast.success("Mental model content cleared");
+      toast.success(t("toastContentCleared"));
       setClearTarget(null);
     } catch {
       // Error toast handled by API client interceptor
@@ -249,7 +270,7 @@ export function MentalModelsView() {
     if (currentBank) {
       loadData();
     }
-  }, [currentBank, selectedTags, tagsMatch]);
+  }, [currentBank, selectedTags, tagsMatch, hidePages]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -313,6 +334,10 @@ export function MentalModelsView() {
               onMatchModeChange={setTagsMatch}
               className="flex-1 min-w-[260px]"
             />
+            <label className="flex items-center gap-2 h-9 text-sm text-muted-foreground">
+              <Switch checked={hidePages} onCheckedChange={setHidePages} />
+              {t("hidePages")}
+            </label>
             <Button onClick={() => setShowCreateMentalModel(true)} size="sm">
               <Plus className="w-4 h-4 mr-2" />
               {t("addMentalModel")}
@@ -405,6 +430,7 @@ export function MentalModelsView() {
                                 setShowUpdateDialog(true);
                               }}
                               onRefresh={handleRowRefresh}
+                              onFullRefresh={setFullRefreshTarget}
                               onClear={(target) =>
                                 setClearTarget({ id: target.id, name: target.name })
                               }
@@ -421,29 +447,30 @@ export function MentalModelsView() {
                             <CompactMarkdown>{m.content}</CompactMarkdown>
                             <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-card to-transparent" />
                           </div>
-                          <div className="flex items-center justify-between text-xs border-t border-border pt-3">
-                            <div className="flex items-center gap-2">
-                              {m.tags.length > 0 && (
-                                <div className="flex gap-1">
-                                  {m.tags.slice(0, 2).map((tag) => (
-                                    <TagChip key={tag} tag={tag} size="xs" />
-                                  ))}
-                                  {m.tags.length > 2 && (
-                                    <span className="px-1.5 py-0.5 rounded text-xs bg-muted text-muted-foreground">
-                                      +{m.tags.length - 2}
-                                    </span>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                            <div className="text-right text-muted-foreground">
-                              <div title={formatAbsoluteDateTime(m.last_refreshed_at)}>
-                                {formatRelativeTime(m.last_refreshed_at)}
+                          {/* Tags and freshness on their own rows: side by side the
+                              freshness line wrapped mid-sentence against the tags in a
+                              three-column grid, and right-aligned wrapping reads ragged. */}
+                          <div className="border-t border-border pt-3 text-xs space-y-1.5">
+                            {m.tags.length > 0 && (
+                              <div className="flex flex-wrap gap-1">
+                                {m.tags.slice(0, 2).map((tag) => (
+                                  <TagChip key={tag} tag={tag} size="xs" />
+                                ))}
+                                {m.tags.length > 2 && (
+                                  <span className="px-1.5 py-0.5 rounded text-xs bg-muted text-muted-foreground">
+                                    +{m.tags.length - 2}
+                                  </span>
+                                )}
                               </div>
-                              <div className="text-[11px] text-muted-foreground/70">
-                                {t("nextRefreshLabel")}: <NextRefresh trigger={m.trigger} />
-                              </div>
-                            </div>
+                            )}
+                            <FreshnessLine
+                              isStale={m.is_stale}
+                              trigger={m.trigger}
+                              lastRefreshedAt={m.last_refreshed_at}
+                              lastMemorySeenAt={m.last_memory_seen_at}
+                              refreshFailedAt={m.last_refresh_failed_at}
+                              attempt={refreshAttempts.get(m.id)}
+                            />
                           </div>
                         </CardContent>
                       </Card>
@@ -460,11 +487,13 @@ export function MentalModelsView() {
                   onSelect={setFilesSelectedId}
                   onOpenDetail={setSelectedMentalModel}
                   refreshingIds={refreshingIds}
+                  refreshAttempts={refreshAttempts}
                   onEdit={(target) => {
                     setMentalModelToUpdate(target);
                     setShowUpdateDialog(true);
                   }}
                   onRefresh={handleRowRefresh}
+                  onFullRefresh={setFullRefreshTarget}
                   onClear={(target) => setClearTarget({ id: target.id, name: target.name })}
                   onDelete={(target) => setDeleteTarget({ id: target.id, name: target.name })}
                 />
@@ -591,6 +620,28 @@ export function MentalModelsView() {
         </AlertDialogContent>
       </AlertDialog>
 
+      <AlertDialog
+        open={!!fullRefreshTarget}
+        onOpenChange={(open) => !open && setFullRefreshTarget(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{tDetail("fullRefreshDialogTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {tDetail("fullRefreshDialogDescription")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter className="flex-row justify-end space-x-2">
+            <AlertDialogCancel className="mt-0">{t("cancelButton")}</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => fullRefreshTarget && handleRowRefresh(fullRefreshTarget, "full")}
+            >
+              {tDetail("fullRefreshDialogConfirm")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       <MentalModelDetailModal
         mentalModelId={selectedMentalModel?.id ?? null}
         onClose={() => setSelectedMentalModel(null)}
@@ -631,6 +682,7 @@ function RowActionsMenu({
   refreshing,
   onEdit,
   onRefresh,
+  onFullRefresh,
   onClear,
   onDelete,
   triggerClassName,
@@ -639,11 +691,13 @@ function RowActionsMenu({
   refreshing: boolean;
   onEdit: (m: MentalModel) => void;
   onRefresh: (m: MentalModel) => void;
+  onFullRefresh: (m: MentalModel) => void;
   onClear: (m: MentalModel) => void;
   onDelete: (m: MentalModel) => void;
   triggerClassName?: string;
 }) {
   const t = useTranslations("mentalModels");
+  const tDetail = useTranslations("mentalModelDetailModal");
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -665,6 +719,24 @@ function RowActionsMenu({
         <DropdownMenuItem onClick={() => onRefresh(m)} disabled={refreshing}>
           <RefreshCw className={`h-4 w-4 mr-2 ${refreshing ? "animate-spin" : ""}`} />
           {t("actionRefresh")}
+        </DropdownMenuItem>
+        {/* Only a delta model drifts; a full-mode one rewrites on every refresh. */}
+        {m.trigger?.mode === "delta" && (
+          <DropdownMenuItem onClick={() => onFullRefresh(m)} disabled={refreshing}>
+            <RotateCcw className="h-4 w-4 mr-2" />
+            {tDetail("actionFullRefresh")}
+          </DropdownMenuItem>
+        )}
+        <DropdownMenuItem onClick={() => printPage(mentalModelDownload(m))} disabled={!m.content}>
+          <Download className="h-4 w-4 mr-2" />
+          {t("actionDownloadPdf")}
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          onClick={() => downloadMarkdown(mentalModelDownload(m))}
+          disabled={!m.content}
+        >
+          <Download className="h-4 w-4 mr-2" />
+          {t("actionDownloadMarkdown")}
         </DropdownMenuItem>
         <DropdownMenuItem onClick={() => onClear(m)}>
           <Eraser className="h-4 w-4 mr-2" />
@@ -695,30 +767,21 @@ function CreateMentalModelDialog({
   const t = useTranslations("mentalModels");
   const { currentBank } = useBank();
   const [creating, setCreating] = useState(false);
-  const [form, setForm] = useState({
-    id: "",
-    name: "",
-    sourceQuery: "",
-    maxTokens: "2048",
-    tags: "",
-    refreshTrigger: "manual" as "manual" | "auto" | "scheduled",
-    mode: "full" as "full" | "delta",
-    refreshCron: "",
-    factTypes: [] as Array<"world" | "experience" | "observation">,
-    excludeMentalModels: false,
-    excludeMentalModelIds: "",
-    tagsMatch: "" as string,
-    tagGroups: "",
-    // Recall overrides for refresh: "" means inherit bank/global default
-    includeChunks: "" as "" | "true" | "false",
-    recallMaxTokens: "",
-    recallChunksMaxTokens: "",
-    responseSchema: "",
-    keepTrace: false,
-  });
+  const emptyForm = { id: "", name: "", sourceQuery: "", maxTokens: "2048", tags: "" };
+  const [form, setForm] = useState(emptyForm);
+  const [triggerForm, setTriggerForm] = useState(() => triggerFormFromTrigger());
+  const resetForms = () => {
+    setForm(emptyForm);
+    setTriggerForm(triggerFormFromTrigger());
+  };
 
   const handleCreate = async () => {
     if (!currentBank || !form.name.trim() || !form.sourceQuery.trim()) return;
+    const trigger = triggerFromForm(triggerForm);
+    if (!trigger) {
+      toast.error(t("invalidTagGroupsJson"));
+      return;
+    }
 
     setCreating(true);
     try {
@@ -730,80 +793,16 @@ function CreateMentalModelDialog({
       const maxTokens = parseInt(form.maxTokens) || 2048;
 
       // Submit mental model creation - content will be generated in background
-      const excludeIds = form.excludeMentalModelIds
-        .split(",")
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0);
-
-      let tagGroups: TagGroup[] | undefined;
-      if (form.tagGroups.trim()) {
-        try {
-          tagGroups = JSON.parse(form.tagGroups.trim());
-        } catch {
-          toast.error(t("invalidTagGroupsJson"));
-          return;
-        }
-      }
-
-      const recallMaxTokens = form.recallMaxTokens.trim()
-        ? parseInt(form.recallMaxTokens, 10)
-        : undefined;
-      const recallChunksMaxTokens = form.recallChunksMaxTokens.trim()
-        ? parseInt(form.recallChunksMaxTokens, 10)
-        : undefined;
-      const includeChunks =
-        form.includeChunks === "true" ? true : form.includeChunks === "false" ? false : undefined;
-
-      // response_schema is only ever set through the schema builder, which
-      // guarantees valid, usable JSON.
-      const responseSchema = form.responseSchema.trim()
-        ? JSON.parse(form.responseSchema.trim())
-        : undefined;
-
       await client.createMentalModel(currentBank, {
         id: form.id.trim() || undefined,
         name: form.name.trim(),
         source_query: form.sourceQuery.trim(),
         tags: tags.length > 0 ? tags : undefined,
         max_tokens: maxTokens,
-        trigger: {
-          mode: form.mode,
-          refresh_after_consolidation: form.refreshTrigger === "auto",
-          refresh_cron:
-            form.refreshTrigger === "scheduled" ? form.refreshCron.trim() || undefined : undefined,
-          fact_types: form.factTypes.length > 0 ? form.factTypes : undefined,
-          exclude_mental_models: form.excludeMentalModels || undefined,
-          exclude_mental_model_ids: excludeIds.length > 0 ? excludeIds : undefined,
-          tags_match: (form.tagsMatch as TagsMatch) || undefined,
-          tag_groups: tagGroups,
-          include_chunks: includeChunks,
-          recall_max_tokens: recallMaxTokens,
-          recall_chunks_max_tokens: recallChunksMaxTokens,
-          response_schema: responseSchema,
-          keep_trace: form.keepTrace,
-        },
+        trigger,
       });
 
-      setForm({
-        id: "",
-        name: "",
-        sourceQuery: "",
-        maxTokens: "2048",
-        tags: "",
-        refreshTrigger: "manual",
-        mode: "full",
-        refreshCron: "",
-        factTypes: [],
-        excludeMentalModels: false,
-        excludeMentalModelIds: "",
-        tagsMatch: "",
-        tagGroups: "",
-        includeChunks: "",
-        recallMaxTokens: "",
-        recallChunksMaxTokens: "",
-        responseSchema: "",
-        keepTrace: false,
-      });
+      resetForms();
       onCreated();
     } catch (error) {
       // Error toast is shown automatically by the API client interceptor
@@ -817,31 +816,12 @@ function CreateMentalModelDialog({
       open={open}
       onOpenChange={(o) => {
         if (!o) {
-          setForm({
-            id: "",
-            name: "",
-            sourceQuery: "",
-            maxTokens: "2048",
-            tags: "",
-            refreshTrigger: "manual",
-            mode: "full",
-            refreshCron: "",
-            factTypes: [],
-            excludeMentalModels: false,
-            excludeMentalModelIds: "",
-            tagsMatch: "",
-            tagGroups: "",
-            includeChunks: "",
-            recallMaxTokens: "",
-            recallChunksMaxTokens: "",
-            responseSchema: "",
-            keepTrace: false,
-          });
+          resetForms();
           onClose();
         }
       }}
     >
-      <DialogContent className="sm:max-w-2xl max-h-[90vh] flex flex-col">
+      <DialogContent className="sm:max-w-4xl max-h-[90vh] flex flex-col">
         <DialogHeader>
           <DialogTitle>{t("createDialogTitle")}</DialogTitle>
           <DialogDescription>{t("createDialogDescription")}</DialogDescription>
@@ -901,266 +881,23 @@ function CreateMentalModelDialog({
             </TabsContent>
 
             <TabsContent value="options" className="space-y-6 pt-4">
-              <section className="space-y-4">
-                <h3 className="text-sm font-semibold text-foreground border-b pb-1">
-                  {t("optionsSectionRefresh")}
-                </h3>
-                {/* Single mutually-exclusive choice: manual, after-consolidation, or scheduled. */}
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsRefreshTriggerLabel")}
-                  </label>
-                  <Select
-                    value={form.refreshTrigger}
-                    onValueChange={(value) =>
-                      setForm({
-                        ...form,
-                        refreshTrigger: value as "manual" | "auto" | "scheduled",
-                        // Drop any cron when leaving the scheduled option.
-                        refreshCron: value === "scheduled" ? form.refreshCron : "",
-                      })
-                    }
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="manual" description={t("optionsRefreshTriggerManualDesc")}>
-                        {t("optionsRefreshTriggerManual")}
-                      </SelectItem>
-                      <SelectItem value="auto" description={t("optionsRefreshTriggerAutoDesc")}>
-                        {t("optionsRefreshTriggerAuto")}
-                      </SelectItem>
-                      <SelectItem
-                        value="scheduled"
-                        description={t("optionsRefreshTriggerScheduledDesc")}
-                      >
-                        {t("optionsRefreshTriggerScheduled")}
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <p className="text-xs text-muted-foreground">
-                    {t("optionsRefreshTriggerDescription")}
-                  </p>
-                </div>
-                {form.refreshTrigger === "scheduled" && (
+              <MentalModelTriggerFields
+                value={triggerForm}
+                onChange={setTriggerForm}
+                tagsField={
                   <div className="space-y-2">
                     <label className="text-sm font-medium text-foreground">
-                      {t("optionsRefreshCronLabel")}
+                      {t("optionsTagsLabel")}
                     </label>
                     <Input
-                      value={form.refreshCron}
-                      onChange={(e) => setForm({ ...form, refreshCron: e.target.value })}
-                      placeholder={t("optionsRefreshCronPlaceholder")}
+                      value={form.tags}
+                      onChange={(e) => setForm({ ...form, tags: e.target.value })}
+                      placeholder={t("optionsTagsPlaceholder")}
                     />
-                    <p className="text-xs text-muted-foreground">
-                      {t("optionsRefreshCronDescription")}
-                    </p>
-                    <CronSchedulePreview cron={form.refreshCron} />
+                    <p className="text-xs text-muted-foreground">{t("optionsTagsDescription")}</p>
                   </div>
-                )}
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsRefreshModeLabel")}
-                  </label>
-                  <Select
-                    value={form.mode}
-                    onValueChange={(value) => setForm({ ...form, mode: value as "full" | "delta" })}
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="full">{t("optionsRefreshModeFull")}</SelectItem>
-                      <SelectItem value="delta">{t("optionsRefreshModeDelta")}</SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <p className="text-xs text-muted-foreground">
-                    {t("optionsRefreshModeDeltaDescription")}
-                  </p>
-                </div>
-              </section>
-
-              <section className="space-y-4">
-                <h3 className="text-sm font-semibold text-foreground border-b pb-1">
-                  {t("optionsSectionOtherModels")}
-                </h3>
-                <div className="flex items-center space-x-2">
-                  <Checkbox
-                    id="exclude-mental-models"
-                    checked={form.excludeMentalModels}
-                    onCheckedChange={(checked) =>
-                      setForm({ ...form, excludeMentalModels: checked === true })
-                    }
-                  />
-                  <label
-                    htmlFor="exclude-mental-models"
-                    className="text-sm font-medium text-foreground cursor-pointer"
-                  >
-                    {t("optionsExcludeAllLabel")}
-                  </label>
-                </div>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsExcludeIdsLabel")}
-                  </label>
-                  <Input
-                    value={form.excludeMentalModelIds}
-                    onChange={(e) => setForm({ ...form, excludeMentalModelIds: e.target.value })}
-                    placeholder={t("optionsExcludeIdsPlaceholder")}
-                  />
-                </div>
-              </section>
-
-              <section className="space-y-4">
-                <h3 className="text-sm font-semibold text-foreground border-b pb-1">
-                  {t("optionsSectionTags")}
-                </h3>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsTagsLabel")}
-                  </label>
-                  <Input
-                    value={form.tags}
-                    onChange={(e) => setForm({ ...form, tags: e.target.value })}
-                    placeholder={t("optionsTagsPlaceholder")}
-                  />
-                  <p className="text-xs text-muted-foreground">{t("optionsTagsDescription")}</p>
-                </div>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsTagsMatchLabel")}
-                  </label>
-                  <Select
-                    value={form.tagsMatch}
-                    onValueChange={(v) => setForm({ ...form, tagsMatch: v === "default" ? "" : v })}
-                  >
-                    <SelectTrigger>
-                      <SelectValue placeholder={t("optionsTagsMatchDefaultPlaceholder")} />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="default">{t("optionsTagsMatchDefault")}</SelectItem>
-                      <SelectItem value="any">{t("optionsTagsMatchAny")}</SelectItem>
-                      <SelectItem value="all">{t("optionsTagsMatchAll")}</SelectItem>
-                      <SelectItem value="any_strict">{t("optionsTagsMatchAnyStrict")}</SelectItem>
-                      <SelectItem value="all_strict">{t("optionsTagsMatchAllStrict")}</SelectItem>
-                      <SelectItem value="exact">{t("optionsTagsMatchExact")}</SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <p className="text-xs text-muted-foreground">
-                    {t("optionsTagsMatchDescription")}
-                  </p>
-                </div>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsTagGroupsLabel")}
-                  </label>
-                  <Textarea
-                    value={form.tagGroups}
-                    onChange={(e) => setForm({ ...form, tagGroups: e.target.value })}
-                    placeholder='e.g., [{"or": [{"tags": ["user:alice"], "match": "all_strict"}, {"tags": ["shared"]}]}]'
-                    rows={3}
-                    className="font-mono text-xs"
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    {t("optionsTagGroupsDescription")}
-                  </p>
-                </div>
-              </section>
-
-              <section className="space-y-4">
-                <h3 className="text-sm font-semibold text-foreground border-b pb-1">
-                  {t("optionsSectionRecall")}
-                </h3>
-                <p className="text-xs text-muted-foreground">{t("optionsRecallDescription")}</p>
-                <div className="space-y-3">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsFactTypesLabel")}
-                  </label>
-                  <FactTypeCheckboxGroup
-                    value={form.factTypes}
-                    onChange={(v) => setForm({ ...form, factTypes: v as FactType[] })}
-                  />
-                  <p className="text-xs text-muted-foreground">{t("optionsFactTypesEmpty")}</p>
-                </div>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsIncludeChunksLabel")}
-                  </label>
-                  <Select
-                    value={form.includeChunks || "default"}
-                    onValueChange={(v) =>
-                      setForm({
-                        ...form,
-                        includeChunks: v === "default" ? "" : (v as "true" | "false"),
-                      })
-                    }
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="default">{t("optionsIncludeChunksDefault")}</SelectItem>
-                      <SelectItem value="true">{t("optionsIncludeChunksYes")}</SelectItem>
-                      <SelectItem value="false">{t("optionsIncludeChunksNo")}</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsRecallMaxTokensLabel")}
-                  </label>
-                  <Input
-                    type="number"
-                    value={form.recallMaxTokens}
-                    onChange={(e) => setForm({ ...form, recallMaxTokens: e.target.value })}
-                    placeholder={t("optionsRecallMaxTokensPlaceholder")}
-                    min="0"
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    {t("optionsRecallMaxTokensDescription")}
-                  </p>
-                </div>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsRecallChunksMaxTokensLabel")}
-                  </label>
-                  <Input
-                    type="number"
-                    value={form.recallChunksMaxTokens}
-                    onChange={(e) => setForm({ ...form, recallChunksMaxTokens: e.target.value })}
-                    placeholder={t("optionsRecallChunksMaxTokensPlaceholder")}
-                    min="0"
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    {t("optionsRecallChunksMaxTokensDescription")}
-                  </p>
-                </div>
-                <ResponseSchemaField
-                  value={form.responseSchema}
-                  onChange={(json) => setForm({ ...form, responseSchema: json })}
-                />
-              </section>
-
-              <section className="space-y-4">
-                <h3 className="text-sm font-semibold text-foreground border-b pb-1">
-                  {t("optionsSectionTroubleshooting")}
-                </h3>
-                <div className="flex items-center space-x-2">
-                  <Checkbox
-                    id="create-keep-trace"
-                    checked={form.keepTrace}
-                    onCheckedChange={(checked) => setForm({ ...form, keepTrace: checked === true })}
-                  />
-                  <label
-                    htmlFor="create-keep-trace"
-                    className="text-sm font-medium text-foreground cursor-pointer"
-                  >
-                    {t("optionsKeepTraceLabel")}
-                  </label>
-                </div>
-                <p className="text-xs text-muted-foreground">{t("optionsKeepTraceDescription")}</p>
-              </section>
+                }
+              />
             </TabsContent>
           </div>
         </Tabs>
@@ -1188,7 +925,7 @@ function CreateMentalModelDialog({
   );
 }
 
-function UpdateMentalModelDialog({
+export function UpdateMentalModelDialog({
   open,
   mentalModel,
   onClose,
@@ -1207,52 +944,25 @@ function UpdateMentalModelDialog({
     sourceQuery: mentalModel.source_query,
     maxTokens: String(mentalModel.max_tokens || 2048),
     tags: mentalModel.tags.join(", "),
-    refreshTrigger: (mentalModel.trigger?.refresh_cron
-      ? "scheduled"
-      : mentalModel.trigger?.refresh_after_consolidation
-        ? "auto"
-        : "manual") as "manual" | "auto" | "scheduled",
-    mode: (mentalModel.trigger?.mode || "full") as "full" | "delta",
-    refreshCron: mentalModel.trigger?.refresh_cron || "",
-    factTypes:
-      (mentalModel.trigger?.fact_types as
-        | Array<"world" | "experience" | "observation">
-        | undefined) || [],
-    excludeMentalModels: mentalModel.trigger?.exclude_mental_models || false,
-    excludeMentalModelIds: (mentalModel.trigger?.exclude_mental_model_ids || []).join(", "),
-    tagsMatch: (mentalModel.trigger?.tags_match as string) || "",
-    tagGroups: mentalModel.trigger?.tag_groups
-      ? JSON.stringify(mentalModel.trigger.tag_groups, null, 2)
-      : "",
-    includeChunks: (mentalModel.trigger?.include_chunks === true
-      ? "true"
-      : mentalModel.trigger?.include_chunks === false
-        ? "false"
-        : "") as "" | "true" | "false",
-    recallMaxTokens:
-      mentalModel.trigger?.recall_max_tokens != null
-        ? String(mentalModel.trigger.recall_max_tokens)
-        : "",
-    recallChunksMaxTokens:
-      mentalModel.trigger?.recall_chunks_max_tokens != null
-        ? String(mentalModel.trigger.recall_chunks_max_tokens)
-        : "",
-    responseSchema: mentalModel.trigger?.response_schema
-      ? JSON.stringify(mentalModel.trigger.response_schema, null, 2)
-      : "",
-    keepTrace: mentalModel.trigger?.keep_trace || false,
   });
   const [form, setForm] = useState(buildFormState);
+  const [triggerForm, setTriggerForm] = useState(() => triggerFormFromTrigger(mentalModel.trigger));
 
   // Reset form when mental model changes or dialog opens
   useEffect(() => {
     if (open) {
       setForm(buildFormState());
+      setTriggerForm(triggerFormFromTrigger(mentalModel.trigger));
     }
   }, [open, mentalModel]);
 
   const handleUpdate = async () => {
     if (!currentBank || !form.name.trim() || !form.sourceQuery.trim()) return;
+    const trigger = triggerFromForm(triggerForm);
+    if (!trigger) {
+      toast.error(t("invalidTagGroupsJson"));
+      return;
+    }
 
     setUpdating(true);
     try {
@@ -1263,57 +973,12 @@ function UpdateMentalModelDialog({
 
       const maxTokens = parseInt(form.maxTokens) || 2048;
 
-      const excludeIds = form.excludeMentalModelIds
-        .split(",")
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0);
-
-      let tagGroups: TagGroup[] | undefined;
-      if (form.tagGroups.trim()) {
-        try {
-          tagGroups = JSON.parse(form.tagGroups.trim());
-        } catch {
-          toast.error(t("invalidTagGroupsJson"));
-          return;
-        }
-      }
-
-      const recallMaxTokens = form.recallMaxTokens.trim()
-        ? parseInt(form.recallMaxTokens, 10)
-        : undefined;
-      const recallChunksMaxTokens = form.recallChunksMaxTokens.trim()
-        ? parseInt(form.recallChunksMaxTokens, 10)
-        : undefined;
-      const includeChunks =
-        form.includeChunks === "true" ? true : form.includeChunks === "false" ? false : undefined;
-
-      // response_schema is only ever set through the schema builder, which
-      // guarantees valid, usable JSON.
-      const responseSchema = form.responseSchema.trim()
-        ? JSON.parse(form.responseSchema.trim())
-        : undefined;
-
       const updated = await client.updateMentalModel(currentBank, mentalModel.id, {
         name: form.name.trim(),
         source_query: form.sourceQuery.trim(),
         tags,
         max_tokens: maxTokens,
-        trigger: {
-          mode: form.mode,
-          refresh_after_consolidation: form.refreshTrigger === "auto",
-          refresh_cron:
-            form.refreshTrigger === "scheduled" ? form.refreshCron.trim() || undefined : undefined,
-          fact_types: form.factTypes.length > 0 ? form.factTypes : undefined,
-          exclude_mental_models: form.excludeMentalModels || undefined,
-          exclude_mental_model_ids: excludeIds.length > 0 ? excludeIds : undefined,
-          tags_match: (form.tagsMatch as TagsMatch) || undefined,
-          tag_groups: tagGroups,
-          include_chunks: includeChunks,
-          recall_max_tokens: recallMaxTokens,
-          recall_chunks_max_tokens: recallChunksMaxTokens,
-          response_schema: responseSchema,
-          keep_trace: form.keepTrace,
-        },
+        trigger,
       });
 
       onUpdated(updated);
@@ -1327,7 +992,7 @@ function UpdateMentalModelDialog({
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-2xl max-h-[90vh] flex flex-col">
+      <DialogContent className="sm:max-w-4xl max-h-[90vh] flex flex-col">
         <DialogHeader>
           <DialogTitle>{t("updateDialogTitle")}</DialogTitle>
           <DialogDescription>{t("updateDialogDescription")}</DialogDescription>
@@ -1383,266 +1048,23 @@ function UpdateMentalModelDialog({
             </TabsContent>
 
             <TabsContent value="options" className="space-y-6 pt-4">
-              <section className="space-y-4">
-                <h3 className="text-sm font-semibold text-foreground border-b pb-1">
-                  {t("optionsSectionRefresh")}
-                </h3>
-                {/* Single mutually-exclusive choice: manual, after-consolidation, or scheduled. */}
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsRefreshTriggerLabel")}
-                  </label>
-                  <Select
-                    value={form.refreshTrigger}
-                    onValueChange={(value) =>
-                      setForm({
-                        ...form,
-                        refreshTrigger: value as "manual" | "auto" | "scheduled",
-                        // Drop any cron when leaving the scheduled option.
-                        refreshCron: value === "scheduled" ? form.refreshCron : "",
-                      })
-                    }
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="manual" description={t("optionsRefreshTriggerManualDesc")}>
-                        {t("optionsRefreshTriggerManual")}
-                      </SelectItem>
-                      <SelectItem value="auto" description={t("optionsRefreshTriggerAutoDesc")}>
-                        {t("optionsRefreshTriggerAuto")}
-                      </SelectItem>
-                      <SelectItem
-                        value="scheduled"
-                        description={t("optionsRefreshTriggerScheduledDesc")}
-                      >
-                        {t("optionsRefreshTriggerScheduled")}
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <p className="text-xs text-muted-foreground">
-                    {t("optionsRefreshTriggerDescription")}
-                  </p>
-                </div>
-                {form.refreshTrigger === "scheduled" && (
+              <MentalModelTriggerFields
+                value={triggerForm}
+                onChange={setTriggerForm}
+                tagsField={
                   <div className="space-y-2">
                     <label className="text-sm font-medium text-foreground">
-                      {t("optionsRefreshCronLabel")}
+                      {t("optionsTagsLabel")}
                     </label>
                     <Input
-                      value={form.refreshCron}
-                      onChange={(e) => setForm({ ...form, refreshCron: e.target.value })}
-                      placeholder={t("optionsRefreshCronPlaceholder")}
+                      value={form.tags}
+                      onChange={(e) => setForm({ ...form, tags: e.target.value })}
+                      placeholder={t("optionsTagsPlaceholder")}
                     />
-                    <p className="text-xs text-muted-foreground">
-                      {t("optionsRefreshCronDescription")}
-                    </p>
-                    <CronSchedulePreview cron={form.refreshCron} />
+                    <p className="text-xs text-muted-foreground">{t("optionsTagsDescription")}</p>
                   </div>
-                )}
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsRefreshModeLabel")}
-                  </label>
-                  <Select
-                    value={form.mode}
-                    onValueChange={(value) => setForm({ ...form, mode: value as "full" | "delta" })}
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="full">{t("optionsRefreshModeFull")}</SelectItem>
-                      <SelectItem value="delta">{t("optionsRefreshModeDelta")}</SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <p className="text-xs text-muted-foreground">
-                    {t("optionsRefreshModeDeltaDescription")}
-                  </p>
-                </div>
-              </section>
-
-              <section className="space-y-4">
-                <h3 className="text-sm font-semibold text-foreground border-b pb-1">
-                  {t("optionsSectionOtherModels")}
-                </h3>
-                <div className="flex items-center space-x-2">
-                  <Checkbox
-                    id="update-exclude-mental-models"
-                    checked={form.excludeMentalModels}
-                    onCheckedChange={(checked) =>
-                      setForm({ ...form, excludeMentalModels: checked === true })
-                    }
-                  />
-                  <label
-                    htmlFor="update-exclude-mental-models"
-                    className="text-sm font-medium text-foreground cursor-pointer"
-                  >
-                    {t("optionsExcludeAllLabel")}
-                  </label>
-                </div>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsExcludeIdsLabel")}
-                  </label>
-                  <Input
-                    value={form.excludeMentalModelIds}
-                    onChange={(e) => setForm({ ...form, excludeMentalModelIds: e.target.value })}
-                    placeholder={t("optionsExcludeIdsPlaceholder")}
-                  />
-                </div>
-              </section>
-
-              <section className="space-y-4">
-                <h3 className="text-sm font-semibold text-foreground border-b pb-1">
-                  {t("optionsSectionTags")}
-                </h3>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsTagsLabel")}
-                  </label>
-                  <Input
-                    value={form.tags}
-                    onChange={(e) => setForm({ ...form, tags: e.target.value })}
-                    placeholder={t("optionsTagsPlaceholder")}
-                  />
-                  <p className="text-xs text-muted-foreground">{t("optionsTagsDescription")}</p>
-                </div>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsTagsMatchLabel")}
-                  </label>
-                  <Select
-                    value={form.tagsMatch || "default"}
-                    onValueChange={(v) => setForm({ ...form, tagsMatch: v === "default" ? "" : v })}
-                  >
-                    <SelectTrigger>
-                      <SelectValue placeholder={t("optionsTagsMatchDefaultPlaceholder")} />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="default">{t("optionsTagsMatchDefault")}</SelectItem>
-                      <SelectItem value="any">{t("optionsTagsMatchAny")}</SelectItem>
-                      <SelectItem value="all">{t("optionsTagsMatchAll")}</SelectItem>
-                      <SelectItem value="any_strict">{t("optionsTagsMatchAnyStrict")}</SelectItem>
-                      <SelectItem value="all_strict">{t("optionsTagsMatchAllStrict")}</SelectItem>
-                      <SelectItem value="exact">{t("optionsTagsMatchExact")}</SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <p className="text-xs text-muted-foreground">
-                    {t("optionsTagsMatchDescription")}
-                  </p>
-                </div>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsTagGroupsLabel")}
-                  </label>
-                  <Textarea
-                    value={form.tagGroups}
-                    onChange={(e) => setForm({ ...form, tagGroups: e.target.value })}
-                    placeholder='e.g., [{"or": [{"tags": ["user:alice"], "match": "all_strict"}, {"tags": ["shared"]}]}]'
-                    rows={3}
-                    className="font-mono text-xs"
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    {t("optionsTagGroupsDescription")}
-                  </p>
-                </div>
-              </section>
-
-              <section className="space-y-4">
-                <h3 className="text-sm font-semibold text-foreground border-b pb-1">
-                  {t("optionsSectionRecall")}
-                </h3>
-                <p className="text-xs text-muted-foreground">{t("optionsRecallDescription")}</p>
-                <div className="space-y-3">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsFactTypesLabel")}
-                  </label>
-                  <FactTypeCheckboxGroup
-                    value={form.factTypes}
-                    onChange={(v) => setForm({ ...form, factTypes: v as FactType[] })}
-                  />
-                  <p className="text-xs text-muted-foreground">{t("optionsFactTypesEmpty")}</p>
-                </div>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsIncludeChunksLabel")}
-                  </label>
-                  <Select
-                    value={form.includeChunks || "default"}
-                    onValueChange={(v) =>
-                      setForm({
-                        ...form,
-                        includeChunks: v === "default" ? "" : (v as "true" | "false"),
-                      })
-                    }
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="default">{t("optionsIncludeChunksDefault")}</SelectItem>
-                      <SelectItem value="true">{t("optionsIncludeChunksYes")}</SelectItem>
-                      <SelectItem value="false">{t("optionsIncludeChunksNo")}</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsRecallMaxTokensLabel")}
-                  </label>
-                  <Input
-                    type="number"
-                    value={form.recallMaxTokens}
-                    onChange={(e) => setForm({ ...form, recallMaxTokens: e.target.value })}
-                    placeholder={t("optionsRecallMaxTokensPlaceholder")}
-                    min="0"
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    {t("optionsRecallMaxTokensDescription")}
-                  </p>
-                </div>
-                <div className="space-y-2">
-                  <label className="text-sm font-medium text-foreground">
-                    {t("optionsRecallChunksMaxTokensLabel")}
-                  </label>
-                  <Input
-                    type="number"
-                    value={form.recallChunksMaxTokens}
-                    onChange={(e) => setForm({ ...form, recallChunksMaxTokens: e.target.value })}
-                    placeholder={t("optionsRecallChunksMaxTokensPlaceholder")}
-                    min="0"
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    {t("optionsRecallChunksMaxTokensDescription")}
-                  </p>
-                </div>
-                <ResponseSchemaField
-                  value={form.responseSchema}
-                  onChange={(json) => setForm({ ...form, responseSchema: json })}
-                />
-              </section>
-
-              <section className="space-y-4">
-                <h3 className="text-sm font-semibold text-foreground border-b pb-1">
-                  {t("optionsSectionTroubleshooting")}
-                </h3>
-                <div className="flex items-center space-x-2">
-                  <Checkbox
-                    id="edit-keep-trace"
-                    checked={form.keepTrace}
-                    onCheckedChange={(checked) => setForm({ ...form, keepTrace: checked === true })}
-                  />
-                  <label
-                    htmlFor="edit-keep-trace"
-                    className="text-sm font-medium text-foreground cursor-pointer"
-                  >
-                    {t("optionsKeepTraceLabel")}
-                  </label>
-                </div>
-                <p className="text-xs text-muted-foreground">{t("optionsKeepTraceDescription")}</p>
-              </section>
+                }
+              />
             </TabsContent>
           </div>
         </Tabs>
@@ -1676,8 +1098,10 @@ function FilesView({
   onSelect,
   onOpenDetail,
   refreshingIds,
+  refreshAttempts,
   onEdit,
   onRefresh,
+  onFullRefresh,
   onClear,
   onDelete,
 }: {
@@ -1686,8 +1110,10 @@ function FilesView({
   onSelect: (id: string) => void;
   onOpenDetail: (m: MentalModel) => void;
   refreshingIds: Set<string>;
+  refreshAttempts: Map<string, RefreshAttempt>;
   onEdit: (m: MentalModel) => void;
   onRefresh: (m: MentalModel) => void;
+  onFullRefresh: (m: MentalModel) => void;
   onClear: (m: MentalModel) => void;
   onDelete: (m: MentalModel) => void;
 }) {
@@ -1723,8 +1149,16 @@ function FilesView({
                       >
                         {m.name}
                       </span>
+                      <StalenessBadge
+                        isStale={m.is_stale}
+                        trigger={m.trigger}
+                        refreshFailedAt={m.last_refresh_failed_at}
+                        attempt={refreshAttempts.get(m.id)}
+                        variant="dot"
+                        className="ml-auto"
+                      />
                       <span
-                        className="ml-auto text-[10px] text-muted-foreground flex-shrink-0"
+                        className="text-[10px] text-muted-foreground flex-shrink-0"
                         title={formatAbsoluteDateTime(m.last_refreshed_at)}
                       >
                         {formatRelativeTime(m.last_refreshed_at)}
@@ -1736,7 +1170,12 @@ function FilesView({
                       </div>
                     )}
                     <div className="text-[10px] text-muted-foreground/70 truncate mt-0.5">
-                      {t("nextRefreshLabel")}: <NextRefresh trigger={m.trigger} />
+                      {t("nextRefreshLabel")}:{" "}
+                      <NextRefresh
+                        trigger={m.trigger}
+                        refreshFailedAt={m.last_refresh_failed_at}
+                        attempt={refreshAttempts.get(m.id)}
+                      />
                     </div>
                   </div>
                 </button>
@@ -1758,36 +1197,33 @@ function FilesView({
                       &ldquo;{selected.source_query}&rdquo;
                     </p>
                   )}
-                  <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
-                    <span
-                      className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/50 px-2.5 py-1 text-muted-foreground"
-                      title={formatAbsoluteDateTime(selected.last_refreshed_at)}
-                    >
-                      <RefreshCw className="w-3 h-3" />
-                      {t("refreshedLabel")} {formatRelativeTime(selected.last_refreshed_at)}
-                    </span>
-                    <span className="inline-flex items-center gap-1.5 rounded-full border border-blue-500/20 bg-blue-500/10 px-2.5 py-1 text-blue-600 dark:text-blue-400">
-                      <Clock className="w-3 h-3" />
-                      {t("nextRefreshLabel")}: <NextRefresh trigger={selected.trigger} />
-                    </span>
-                    {selected.tags.length > 0 && (
-                      <div className="flex gap-1">
-                        {selected.tags.map((tag) => (
-                          <TagChip key={tag} tag={tag} />
-                        ))}
-                      </div>
-                    )}
-                  </div>
+                  <FreshnessLine
+                    className="mt-2"
+                    isStale={selected.is_stale}
+                    trigger={selected.trigger}
+                    lastRefreshedAt={selected.last_refreshed_at}
+                    lastMemorySeenAt={selected.last_memory_seen_at}
+                    refreshFailedAt={selected.last_refresh_failed_at}
+                    attempt={refreshAttempts.get(selected.id)}
+                  />
+                  {selected.tags.length > 0 && (
+                    <div className="flex flex-wrap gap-1 mt-2">
+                      {selected.tags.map((tag) => (
+                        <TagChip key={tag} tag={tag} />
+                      ))}
+                    </div>
+                  )}
                 </div>
                 <div className="flex items-center gap-1 flex-shrink-0">
                   <Button variant="outline" size="sm" onClick={() => onOpenDetail(selected)}>
-                    Open
+                    {t("actionOpenDetail")}
                   </Button>
                   <RowActionsMenu
                     m={selected}
                     refreshing={refreshingIds.has(selected.id)}
                     onEdit={onEdit}
                     onRefresh={onRefresh}
+                    onFullRefresh={onFullRefresh}
                     onClear={onClear}
                     onDelete={onDelete}
                   />

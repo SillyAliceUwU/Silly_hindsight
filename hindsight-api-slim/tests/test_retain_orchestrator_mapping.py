@@ -15,7 +15,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from hindsight_api.engine.retain import embedding_utils, entity_processing, link_creation, link_utils, orchestrator
+from hindsight_api.engine.memories.pg import links as link_utils
+from hindsight_api.engine.retain import embedding_utils, entity_processing, link_creation, orchestrator
 from hindsight_api.engine.retain.orchestrator import (
     _map_results_to_contents,
     _pre_resolve_phase1,
@@ -130,7 +131,10 @@ class TestProcessExtractedFacts:
         assert [fact.fact_text for fact in result.extracted_facts] == ["Alice joined Acme", "Bob leads the ML team"]
         assert [fact.chunk_index for fact in result.extracted_facts] == [10, 12]
         assert [fact.fact_text for fact in result.processed_facts] == ["Alice joined Acme", "Bob leads the ML team"]
-        assert [fact.embedding for fact in result.processed_facts] == [[10.0], [12.0]]
+        # Packed on the way in (#3756), so compare against the packed form: the point of
+        # the assertion is that the SURVIVING facts keep THEIR embeddings — that the
+        # rejected fact's 11.0 did not shift the mapping by one — not the container type.
+        assert [list(fact.embedding) for fact in result.processed_facts] == [[10.0], [12.0]]
         assert result.retained_index_by_original == [0, None, 1]
 
     def test_remaps_canonical_relations_and_drops_rejected_targets(self):
@@ -185,14 +189,14 @@ class TestEmbeddingsBatchLengthGuarantee:
         # through — `zip(extracted_facts, embeddings)` would otherwise drop
         # facts and break unit_id alignment downstream.
         backend = MagicMock()
-        backend.encode_documents.return_value = [[0.1, 0.2]]  # only 1 vector for 3 inputs
+        backend.encode_documents = AsyncMock(return_value=[[0.1, 0.2]])  # only 1 vector for 3 inputs
 
         with pytest.raises(RuntimeError, match="returned 1 vectors for 3 input texts"):
             asyncio.run(embedding_utils.generate_embeddings_batch(backend, ["a", "b", "c"]))
 
     def test_raises_when_backend_returns_more_embeddings(self):
         backend = MagicMock()
-        backend.encode_documents.return_value = [[0.1], [0.2], [0.3]]
+        backend.encode_documents = AsyncMock(return_value=[[0.1], [0.2], [0.3]])
 
         with pytest.raises(RuntimeError, match="returned 3 vectors for 2 input texts"):
             asyncio.run(embedding_utils.generate_embeddings_batch(backend, ["a", "b"]))
@@ -200,7 +204,7 @@ class TestEmbeddingsBatchLengthGuarantee:
     def test_passes_through_aligned_embeddings(self):
         backend = MagicMock()
         backend.dimension = 1
-        backend.encode_documents.return_value = [[0.1], [0.2]]
+        backend.encode_documents = AsyncMock(return_value=[[0.1], [0.2]])
 
         result = asyncio.run(embedding_utils.generate_embeddings_batch(backend, ["a", "b"]))
 
@@ -209,7 +213,7 @@ class TestEmbeddingsBatchLengthGuarantee:
     def test_raises_when_backend_returns_empty_embedding_vector(self):
         backend = MagicMock()
         backend.dimension = 3
-        backend.encode_documents.return_value = [[0.1, 0.2, 0.3], []]
+        backend.encode_documents = AsyncMock(return_value=[[0.1, 0.2, 0.3], []])
 
         with pytest.raises(RuntimeError, match="embedding 1 has dimension 0; expected 3"):
             asyncio.run(embedding_utils.generate_embeddings_batch(backend, ["a", "b"]))
@@ -217,12 +221,24 @@ class TestEmbeddingsBatchLengthGuarantee:
     def test_raises_when_backend_returns_wrong_embedding_dimension(self):
         backend = MagicMock()
         backend.dimension = 3
-        backend.encode_documents.return_value = [[0.1, 0.2, 0.3], [0.4, 0.5]]
+        backend.encode_documents = AsyncMock(return_value=[[0.1, 0.2, 0.3], [0.4, 0.5]])
 
         with pytest.raises(RuntimeError, match="embedding 1 has dimension 2; expected 3"):
             asyncio.run(embedding_utils.generate_embeddings_batch(backend, ["a", "b"]))
 
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+    def test_raises_when_backend_returns_non_finite_embedding(self, bad):
+        backend = MagicMock()
+        backend.dimension = 3
+        backend.encode_documents = AsyncMock(return_value=[[0.1, 0.2, 0.3], [0.4, bad, bad]])
 
+        with pytest.raises(RuntimeError, match=r"embedding 1 contains 2 non-finite value\(s\) \(NaN/Inf\) of 3"):
+            asyncio.run(embedding_utils.generate_embeddings_batch(backend, ["a", "b"]))
+
+
+# The semantic-link ANN is Postgres's: a store that owns its memories derives those edges
+# itself, so the engine never computes a threshold to propagate.
+@pytest.mark.memory_backend_incompatible
 class TestSemanticLinkThresholdPropagation:
     @pytest.mark.asyncio
     async def test_phase1_ann_uses_resolved_semantic_link_threshold(self, monkeypatch):

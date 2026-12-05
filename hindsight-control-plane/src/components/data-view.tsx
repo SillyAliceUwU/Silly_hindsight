@@ -1,15 +1,31 @@
 "use client";
 
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
-import { useTranslations } from "next-intl";
+import { useTranslations, useLocale } from "next-intl";
 import { client } from "@/lib/api";
+import {
+  GraphParams,
+  cachedGraph,
+  fetchGraph,
+  isFresh,
+  prefetchGraph,
+  sameGraph,
+  storeGraph,
+} from "@/lib/graph-cache";
 import { useBank } from "@/lib/bank-context";
+import {
+  AppliedMemoryFilters,
+  hasActiveMemoryFilters,
+  shouldShowEmptyBankState,
+} from "@/lib/memory-filters";
 import { EntityChip, TagChip } from "@/components/ui/facet-chip";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   Calendar,
   ZoomIn,
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
   ZoomOut,
   ChevronLeft,
   ChevronRight,
@@ -50,6 +66,20 @@ import { ScatterChart, Plus, FileText } from "lucide-react";
 
 type FactType = "world" | "experience" | "observation";
 type ViewMode = "table" | "timeline" | "constellation";
+const DEFAULT_FETCH_LIMIT = 1000;
+
+// Constellation, table or timeline: kept across tabs and visits, so someone who
+// works in the table doesn't land back on the constellation every time.
+const VIEW_MODE_KEY = "hindsight.memories.viewMode";
+function readViewMode(): ViewMode {
+  try {
+    const v = localStorage.getItem(VIEW_MODE_KEY);
+    if (v === "table" || v === "timeline" || v === "constellation") return v;
+  } catch {
+    // No storage (server render, blocked): use the default.
+  }
+  return "constellation";
+}
 
 // Categorical palette for coloring observation scopes (exact tag sets) when
 // "Group by scope" clusters the constellation. Distinct, reasonably separable hues.
@@ -78,6 +108,8 @@ interface DataViewProps {
   chunkId?: string;
   compact?: boolean;
   onExpandToggle?: () => void;
+  /** Sibling tabs to warm in the background once this one has loaded. */
+  prefetchTypes?: FactType[];
 }
 
 export function DataView({
@@ -86,16 +118,44 @@ export function DataView({
   chunkId,
   compact = false,
   onExpandToggle,
+  prefetchTypes,
 }: DataViewProps) {
   const t = useTranslations("dataView");
   const tAddDoc = useTranslations("addDocument");
   const { currentBank } = useBank();
-  const [viewMode, setViewMode] = useState<ViewMode>("constellation");
+  const [viewMode, setViewMode] = useState<ViewMode>(readViewMode);
+  const chooseViewMode = (mode: ViewMode) => {
+    setViewMode(mode);
+    try {
+      localStorage.setItem(VIEW_MODE_KEY, mode);
+    } catch {
+      // Storage blocked: the choice just won't outlive this view.
+    }
+  };
   const [compactMode, setCompactMode] = useState(compact);
-  const [data, setData] = useState<any>(null);
+  // Open on whatever this tab showed last (if anything), not on a spinner.
+  const [data, setData] = useState<any>(
+    () =>
+      (currentBank &&
+        cachedGraph({
+          bank_id: currentBank,
+          type: factType,
+          limit: DEFAULT_FETCH_LIMIT,
+          document_id: documentId,
+          chunk_id: chunkId,
+        })?.data) ??
+      null
+  );
   const [loading, setLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [tagFilters, setTagFilters] = useState<string[]>([]);
+  // The filters that actually produced the `data` currently on screen. This
+  // deliberately lags the live filter state: `searchQuery` only reaches the
+  // server on Enter, so deciding "is this bank empty?" from what the user has
+  // *typed* makes backspacing a zero-result search swap the results for the
+  // "no memories yet" screen — which unmounts the search box along with it
+  // (issue #3670).
+  const [appliedFilters, setAppliedFilters] = useState<AppliedMemoryFilters>({ q: "", tags: [] });
   // Observation scope filtering: the distinct scopes available, and the selected
   // one. `null` = all scopes; `[]` = the global (untagged) scope; otherwise an
   // exact tag set. Mutually exclusive with the free-form tag filter above.
@@ -109,7 +169,7 @@ export function DataView({
   const itemsPerPage = 100;
 
   // Fetch limit state - how many memories to load from the API
-  const [fetchLimit, setFetchLimit] = useState(1000);
+  const [fetchLimit, setFetchLimit] = useState(DEFAULT_FETCH_LIMIT);
 
   // Which timestamp drives the constellation recency color
   type RecencyBasis = "mentioned_at" | "occurred_start" | "occurred_end";
@@ -145,43 +205,103 @@ export function DataView({
     });
   };
 
+  const loadConsolidationStatus = async () => {
+    if (!currentBank || factType !== "observation") return;
+    try {
+      const stats: any = await client.getBankStats(currentBank);
+      setConsolidationStatus({
+        pending_consolidation: stats.pending_consolidation || 0,
+        last_consolidated_at: stats.last_consolidated_at || null,
+      });
+    } catch {
+      // Error toast is shown automatically by the API client interceptor
+    }
+  };
+
+  // The read this view is waiting on. A newer read, or leaving the tab,
+  // cancels it so it stops competing with the one the user is looking at.
+  const readRef = useRef<AbortController | null>(null);
+  useEffect(
+    () => () => {
+      readRef.current?.abort();
+      // A remount (StrictMode does one in dev) must load again, not be
+      // collapsed into the read this cleanup just cancelled.
+      lastAutoLoadSig.current = null;
+    },
+    []
+  );
+
   // `silent` skips the loading spinner — used by the background consolidation
-  // poll so the view refreshes in place without flashing.
+  // poll so the view refreshes in place without flashing; a silent read never
+  // cancels one the user started. `force` skips the cache (refresh, poll).
   const loadData = async (
     limit?: number,
     q?: string,
     tags?: string[],
     tagsMatch?: string,
-    silent = false
+    silent = false,
+    force = false
   ) => {
     if (!currentBank) return;
+    if (silent && readRef.current) return;
 
+    const params: GraphParams = {
+      bank_id: currentBank,
+      type: factType,
+      limit: limit ?? fetchLimit,
+      q,
+      tags,
+      tags_match: tagsMatch,
+      document_id: documentId,
+      chunk_id: chunkId,
+    };
+    const applied = { q: q ?? "", tags: tags ?? [], tagsMatch };
+
+    const hit = force ? undefined : cachedGraph(params);
+    if (hit) {
+      setData(hit.data);
+      setAppliedFilters(applied);
+      if (isFresh(hit)) {
+        readRef.current?.abort();
+        readRef.current = null;
+        setLoading(false);
+        loadConsolidationStatus();
+        return;
+      }
+      silent = true;
+    }
+
+    readRef.current?.abort();
+    const read = new AbortController();
+    readRef.current = read;
     if (!silent) setLoading(true);
     try {
-      const graphData: any = await client.getGraph({
-        bank_id: currentBank,
-        type: factType,
-        limit: limit ?? fetchLimit,
-        q,
-        tags,
-        tags_match: tagsMatch,
-        document_id: documentId,
-        chunk_id: chunkId,
-      });
-      setData(graphData);
-
-      // Fetch consolidation status for observations
-      if (factType === "observation") {
-        const stats: any = await client.getBankStats(currentBank);
-        setConsolidationStatus({
-          pending_consolidation: stats.pending_consolidation || 0,
-          last_consolidated_at: stats.last_consolidated_at || null,
-        });
+      const graphData: any = await fetchGraph(params, read.signal);
+      if (read.signal.aborted) return;
+      storeGraph(params, graphData);
+      // A background refresh that found nothing new keeps the old object, so the
+      // constellation doesn't lay itself out again for the same memories.
+      setData((prev: unknown) => (sameGraph(prev, graphData) ? prev : graphData));
+      setAppliedFilters(applied);
+      loadConsolidationStatus();
+      // The sibling tabs are one click away and each read is slow on a big
+      // bank: warm them now, one after another, behind the visible one.
+      if (prefetchTypes && !q && !tags) {
+        prefetchTypes.reduce(
+          (chain, ft) =>
+            chain.then(() =>
+              prefetchGraph({ bank_id: currentBank, type: ft, limit: DEFAULT_FETCH_LIMIT })
+            ),
+          Promise.resolve()
+        );
       }
     } catch (error) {
       // Error toast is shown automatically by the API client interceptor
     } finally {
-      if (!silent) setLoading(false);
+      if (readRef.current === read) {
+        readRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -212,8 +332,9 @@ export function DataView({
     if (showInvalidated) return invalidatedRows;
     return data?.table_rows ?? [];
   }, [data, showInvalidated, invalidatedRows]);
-  const hasActiveMemoryFilters =
-    searchQuery.trim().length > 0 || tagFilters.length > 0 || selectedScope !== null;
+  // Read from the applied filters, not the live ones, so every "filtered vs.
+  // unfiltered" label describes the rows actually on screen.
+  const filtersActive = hasActiveMemoryFilters(appliedFilters);
 
   // Helper to get normalized link type
   const getLinkTypeCategory = (type: string | undefined): string => {
@@ -460,7 +581,7 @@ export function DataView({
   useEffect(() => {
     pollTickRef.current = () => {
       const { tags, match } = resolveTagQuery();
-      loadData(undefined, searchQuery || undefined, tags, match, true);
+      loadData(undefined, searchQuery || undefined, tags, match, true, true);
       loadScopes();
     };
   });
@@ -477,7 +598,7 @@ export function DataView({
           <Spinner size="lg" variant="jump" className="mx-auto mb-3" />
           <p className="text-muted-foreground">{t("loadingMemories")}</p>
         </div>
-      ) : data && data.total_units === 0 && !hasActiveMemoryFilters ? (
+      ) : data && shouldShowEmptyBankState(data.total_units, appliedFilters) ? (
         <div className="text-center py-20">
           <FileText className="w-10 h-10 mx-auto mb-4 text-muted-foreground/50" />
           <h3 className="text-base font-medium text-foreground mb-1">{t("noMemoriesYet")}</h3>
@@ -518,7 +639,18 @@ export function DataView({
                   <Input
                     type="text"
                     value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setSearchQuery(next);
+                      // Emptying the box is the one edit that doesn't need an
+                      // Enter to be unambiguous: re-run the query unfiltered so
+                      // the full list (and its total) comes straight back.
+                      if (next === "" && appliedFilters.q !== "" && currentBank) {
+                        setCurrentPage(1);
+                        const { tags, match } = resolveTagQuery();
+                        loadData(undefined, undefined, tags, match);
+                      }
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") {
                         e.preventDefault();
@@ -575,8 +707,8 @@ export function DataView({
               </Button>
             </div>
           ) : (
-            <div className="flex items-center justify-between mb-6">
-              <div className="flex items-center gap-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                 {compact && (
                   <Button
                     variant="ghost"
@@ -595,7 +727,7 @@ export function DataView({
                   </Button>
                 )}
                 <div className="text-sm text-muted-foreground">
-                  {hasActiveMemoryFilters ? (
+                  {filtersActive ? (
                     t("matchingMemories", { count: filteredTableRows.length })
                   ) : data.table_rows?.length < data.total_units ? (
                     <span>
@@ -655,7 +787,14 @@ export function DataView({
                           onClick={() =>
                             (() => {
                               const { tags, match } = resolveTagQuery();
-                              loadData(fetchLimit, searchQuery || undefined, tags, match);
+                              loadData(
+                                fetchLimit,
+                                searchQuery || undefined,
+                                tags,
+                                match,
+                                false,
+                                true
+                              );
                             })()
                           }
                           disabled={loading}
@@ -669,9 +808,9 @@ export function DataView({
                   </span>
                 )}
               </div>
-              <div className="flex items-center gap-2 bg-muted rounded-lg p-1">
+              <div className="flex max-w-full items-center gap-2 overflow-x-auto bg-muted rounded-lg p-1">
                 <button
-                  onClick={() => setViewMode("constellation")}
+                  onClick={() => chooseViewMode("constellation")}
                   className={`px-3 py-1.5 rounded-md text-sm font-medium transition-all flex items-center gap-1.5 ${
                     viewMode === "constellation"
                       ? "bg-background text-foreground shadow-sm"
@@ -682,7 +821,7 @@ export function DataView({
                   {t("constellation")}
                 </button>
                 <button
-                  onClick={() => setViewMode("table")}
+                  onClick={() => chooseViewMode("table")}
                   className={`px-3 py-1.5 rounded-md text-sm font-medium transition-all flex items-center gap-1.5 ${
                     viewMode === "table"
                       ? "bg-background text-foreground shadow-sm"
@@ -693,7 +832,7 @@ export function DataView({
                   {t("table")}
                 </button>
                 <button
-                  onClick={() => setViewMode("timeline")}
+                  onClick={() => chooseViewMode("timeline")}
                   className={`px-3 py-1.5 rounded-md text-sm font-medium transition-all flex items-center gap-1.5 ${
                     viewMode === "timeline"
                       ? "bg-background text-foreground shadow-sm"
@@ -1041,7 +1180,7 @@ export function DataView({
                     })()
                   ) : (
                     <div className="text-center py-12 text-muted-foreground">
-                      {hasActiveMemoryFilters ? t("noMemoriesMatchFilter") : t("noMemoriesFound")}
+                      {filtersActive ? t("noMemoriesMatchFilter") : t("noMemoriesFound")}
                     </div>
                   )}
                 </div>
@@ -1097,7 +1236,11 @@ export function TimelineView({
   onMemoryClick: (id: string) => void;
 }) {
   const t = useTranslations("dataView");
+  const locale = useLocale();
   const [granularity, setGranularity] = useState<Granularity>("month");
+  // Newest first by default, like `memories/list?order=desc`: the timeline used to be
+  // oldest-first only, which put today's memories on the last page (#5475).
+  const [newestFirst, setNewestFirst] = useState(true);
   const [currentIndex, setCurrentIndex] = useState(0);
   const timelineRef = useRef<HTMLDivElement>(null);
 
@@ -1111,13 +1254,13 @@ export function TimelineView({
       .sort((a: any, b: any) => {
         const dateA = new Date(a.occurred_start).getTime();
         const dateB = new Date(b.occurred_start).getTime();
-        return dateA - dateB;
+        return newestFirst ? dateB - dateA : dateA - dateB;
       });
 
     const withoutDates = filteredRows.filter((row: any) => !row.occurred_start);
 
     return { sortedItems: withDates, itemsWithoutDates: withoutDates };
-  }, [filteredRows]);
+  }, [filteredRows, newestFirst]);
 
   // Group items by granularity
   const timelineGroups = useMemo(() => {
@@ -1147,13 +1290,13 @@ export function TimelineView({
         case "year":
           return key;
         case "month":
-          return date.toLocaleDateString("en-US", { year: "numeric", month: "short" });
+          return date.toLocaleDateString(locale, { year: "numeric", month: "short" });
         case "week":
           const endOfWeek = new Date(date);
           endOfWeek.setDate(date.getDate() + 6);
-          return `${date.toLocaleDateString("en-US", { month: "short", day: "numeric" })} - ${endOfWeek.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}`;
+          return `${date.toLocaleDateString(locale, { month: "short", day: "numeric" })} - ${endOfWeek.toLocaleDateString(locale, { month: "short", day: "numeric", year: "numeric" })}`;
         case "day":
-          return date.toLocaleDateString("en-US", {
+          return date.toLocaleDateString(locale, {
             weekday: "short",
             month: "short",
             day: "numeric",
@@ -1179,7 +1322,9 @@ export function TimelineView({
     });
 
     return Object.entries(groups)
-      .sort(([, a], [, b]) => a.date.getTime() - b.date.getTime())
+      .sort(([, a], [, b]) =>
+        newestFirst ? b.date.getTime() - a.date.getTime() : a.date.getTime() - b.date.getTime()
+      )
       .map(([key, { items, date }]) => ({
         key,
         label: getGroupLabel(key, date),
@@ -1239,8 +1384,8 @@ export function TimelineView({
 
   const formatDateTime = (dateStr: string) => {
     const date = new Date(dateStr);
-    const dateFormatted = date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-    const timeFormatted = date.toLocaleTimeString("en-US", {
+    const dateFormatted = date.toLocaleDateString(locale, { month: "short", day: "numeric" });
+    const timeFormatted = date.toLocaleTimeString(locale, {
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
@@ -1262,18 +1407,37 @@ export function TimelineView({
         {/* Controls */}
         <div className="flex items-center justify-between mb-3 gap-4">
           <div className="text-xs text-muted-foreground">
-            {t("timelineMemoriesCount", { count: sortedItems.length })}
-            {itemsWithoutDates.length > 0 &&
-              ` ${t("timelineWithoutDates", { count: itemsWithoutDates.length })}`}
+            <span>{t("timelineMemoriesCount", { count: sortedItems.length })}</span>
             {dateRange && (
-              <span className="ml-2 text-foreground">
-                ({dateRange.first.toLocaleDateString("en-US", { month: "short", year: "numeric" })}{" "}
-                → {dateRange.last.toLocaleDateString("en-US", { month: "short", year: "numeric" })})
+              <span className="ml-1.5 text-foreground">
+                ({dateRange.first.toLocaleDateString(locale, { month: "short", year: "numeric" })} →{" "}
+                {dateRange.last.toLocaleDateString(locale, { month: "short", year: "numeric" })})
               </span>
             )}
+            {itemsWithoutDates.length > 0 &&
+              ` ${t("timelineWithoutDates", { count: itemsWithoutDates.length })}`}
           </div>
 
           <div className="flex items-center gap-1">
+            {/* Sort order */}
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                setNewestFirst((v) => !v);
+                setCurrentIndex(0);
+              }}
+              className="h-7 px-2 mr-2 text-[10px] gap-1"
+              title={newestFirst ? t("sortNewestFirst") : t("sortOldestFirst")}
+            >
+              {newestFirst ? (
+                <ArrowDownWideNarrow className="h-3 w-3" />
+              ) : (
+                <ArrowUpNarrowWide className="h-3 w-3" />
+              )}
+              {newestFirst ? t("sortNewestFirst") : t("sortOldestFirst")}
+            </Button>
+
             {/* Zoom controls */}
             <div className="flex items-center border border-border rounded mr-2">
               <Button

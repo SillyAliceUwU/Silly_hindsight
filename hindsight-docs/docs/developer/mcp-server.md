@@ -107,6 +107,8 @@ The MCP server operates in two modes depending on the URL:
 
 **Multi-bank mode** exposes all tools with an optional `bank_id` parameter, plus bank management tools (`list_banks`, `create_bank`, `get_bank_stats`).
 
+**Knowledge banks** have their own endpoint, `/mcp/kb/{bank_id}/`, which lists only the [knowledge-bank tools](#knowledge-bank-tools). A memory bank's `/mcp/{bank_id}/` never lists them. `/mcp/` lists both, plus `list_knowledge_banks` and `create_knowledge_bank`.
+
 ## Tool Metadata and Instructions
 
 Hindsight can append deployment-specific guidance to the `retain` and `recall` MCP tool descriptions. Set `HINDSIGHT_API_MCP_INSTRUCTIONS` on the API server when clients should see local rules, such as which tags to use or which memories should be retained.
@@ -114,6 +116,16 @@ Hindsight can append deployment-specific guidance to the `retain` and `recall` M
 ```bash
 export HINDSIGHT_API_MCP_INSTRUCTIONS="Use project:<name> tags for project-specific memories."
 ```
+
+### Per-bank server instructions
+
+A bank can carry its own MCP server instructions in its `mcp_server_instructions` config field. They are sent in the `initialize` response to every client that connects to the bank's single-bank endpoint (`/mcp/{bank_id}/`), so a newly connected agent knows how to use the bank without a hand-pasted prompt: which document to read first, which tags to save new facts with, and so on. Set it with the [bank config API](./configuration.mdx#mcp-server) or in the control plane's bank configuration.
+
+- The text is read when a client connects, so a change applies to the next connection.
+- At most 4,000 characters. Set it to `null` to remove it.
+- The multi-bank endpoint (`/mcp/`) does not send it: a multi-bank connection reaches every bank, so no one bank's instructions describe it.
+- How the text is used is up to the client. Clients that support MCP server instructions add them to the model's context; others ignore them.
+- Anyone who can change the bank's config can change what every connecting agent is told, including an agent with the `update_bank` tool. Restrict that tool with [`mcp_enabled_tools`](./api/memory-banks.mdx#mcp_enabled_tools) if connected agents should not edit it.
 
 MCP clients that read tool annotations also receive safety hints from the built-in tools:
 
@@ -198,13 +210,21 @@ Search memories to provide personalized responses.
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `query` | string | Yes | Natural language search query |
-| `max_tokens` | integer | No | Maximum tokens to return (default: 4096) |
+| `max_tokens` | integer | No | Token budget for the facts' text (default: 4096). Per-result metadata (id, tags, scores, dates) is not counted, so the response is several times larger |
 | `budget` | string | No | Search thoroughness: `low`, `mid`, or `high` (default: `high`) |
 | `types` | list[string] | No | Filter by fact type: `world`, `experience`, `observation`. Defaults to all |
-| `tags` | list[string] | No | Filter memories by tags |
-| `tags_match` | string | No | Tag matching mode: `any` (default) or `all` |
+| `tags` | list[string] | No | Filter memories by tags. Omit for no filter |
+| `tags_match` | string | No | `any` (default), `all`, `any_strict`, `all_strict`, or `exact`. With `exact`, pass `tags: []` to select the untagged/global scope |
+| `tag_groups` | list[object] | No | Compound boolean tag filter. Mutually exclusive with `tags`; each leaf has its own `match` value |
 | `query_timestamp` | string | No | ISO 8601 timestamp — recall as if asking at this point in time; anchors relative temporal expressions and recency scoring |
 | `min_scores` | object | No | Optional per-stage score floors, e.g. `{"reranker": 0.5}`. Keys: `semantic`/`keyword` (retrieval-level cutoffs), `reranker`/`final` (post-ranking). All inclusive and AND-ed; omit for no filtering. Reranker scores aren't calibrated across queries — calibrate before use |
+| `temporal_window` | object | No | An explicit `{"start": ISO, "end": ISO}` period to search over, used instead of reading dates out of the query text. Ranks memories dated inside the window higher; it does not drop the ones outside it, so it can't restrict results to a period |
+| `include_chunks` | boolean | No | Also return the source text chunks the facts came from. Use it when you need exact strings (paths, IDs, commands) that extraction may have reworded. Default: `false` |
+| `max_chunk_tokens` | integer | No | Max tokens of source chunks when `include_chunks` is set (default: 8192) |
+| `include_entities` | boolean | No | Also return observations about the entities in the results. Default: `false` |
+| `max_entity_tokens` | integer | No | Max tokens of entity observations when `include_entities` is set (default: 500) |
+| `include_source_facts` | boolean | No | For observation results, also return the facts they were built from. Default: `false` |
+| `max_source_facts_tokens` | integer | No | Max tokens of source facts when `include_source_facts` is set (default: 4096) |
 
 **Example:**
 ```json
@@ -237,9 +257,14 @@ Generate thoughtful analysis by synthesizing stored memories with the bank's per
 | `budget` | string | No | Search budget: `low`, `mid`, or `high` (default: `low`) |
 | `max_tokens` | integer | No | Maximum tokens in the response (default: 4096) |
 | `response_schema` | object | No | JSON Schema for structured output. When provided, the response includes a `structured_output` field |
-| `tags` | list[string] | No | Filter memories by tags before reflecting |
-| `tags_match` | string | No | Tag matching mode: `any` (default) or `all` |
+| `tags` | list[string] | No | Scope memories, observations, mental models, and tagged directives. Omitted tags leave memory retrieval unfiltered but load only untagged directives |
+| `tags_match` | string | No | `any` (default), `all`, `any_strict`, `all_strict`, or `exact`. Untagged directives remain global in every mode |
 | `include_trace` | boolean | No | Include `tool_trace` and `llm_trace` debugging output. Defaults to `false` to keep responses small |
+
+The MCP tool forwards `tags_match` only when `tags` is present. Pass
+`tags: []` with `tags_match: "exact"` to select the empty/global scope for raw
+facts, observations, and mental models; directive loading also selects only
+untagged directives.
 
 **Example:**
 ```json
@@ -268,11 +293,17 @@ Create a mental model — a living document that stays current with your memorie
 |-----------|------|----------|-------------|
 | `name` | string | Yes | Human-readable name for the mental model |
 | `source_query` | string | Yes | The query used to generate and refresh the model |
-| `mental_model_id` | string | No | Custom ID (alphanumeric lowercase with hyphens). Auto-generated if not provided |
+| `mental_model_id` | string | No | Custom ID (same rules as a bank id: at most 192 bytes of UTF-8, no '/' and no control characters). Auto-generated if not provided |
 | `tags` | list[string] | No | Tags for organizing and filtering models |
 | `tags_match` | string | No | How the model's tags are matched against memories on refresh: `any`, `all`, `any_strict`, `all_strict`, or `exact`. See the note below on the default |
+| `trigger` | object | No | Refresh policy — see [Trigger settings](#trigger-settings) |
 | `max_tokens` | integer | No | Maximum tokens for model content (default: 2048) |
-| `trigger_refresh_after_consolidation` | boolean | No | Auto-refresh this model after memory consolidation (default: `false`) |
+| `trigger_refresh_after_consolidation` | boolean | No | Legacy shorthand for `trigger.refresh_after_consolidation` |
+
+`trigger` is the preferred form for refresh settings; `tags_match` and
+`trigger_refresh_after_consolidation` remain as shorthands for existing
+integrations. Setting the same field both ways is an error rather than one
+silently winning.
 
 :::warning Tagged models default to `all_strict`
 When a mental model has `tags` but no explicit `tags_match`, its refresh matches memories with **`all_strict`** — a memory must carry **every** one of the model's tags to be included. If your memories use narrow, single-topic tags (e.g. `["project:status"]`) while the model is tagged broadly (e.g. `["projects", "mental-model"]`), the refresh filters out everything and the content comes back empty.
@@ -313,6 +344,9 @@ Content generation runs asynchronously. The response includes an `operation_id` 
 
 List all mental models in a bank, optionally filtered by tags.
 
+Returns metadata only — `id`, `name`, `tags`, `is_stale` and timestamps. To read a
+model's synthesized content, call `get_mental_model` with an id from this list.
+
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `tags` | list[string] | No | Filter models by tags |
@@ -340,7 +374,61 @@ Update a mental model's metadata or settings.
 | `source_query` | string | No | New source query |
 | `tags` | list[string] | No | New tags |
 | `max_tokens` | integer | No | New max tokens |
+| `trigger` | object | No | Refresh-policy fields to change — see [Trigger settings](#trigger-settings). This is a patch: omitted fields keep their current values |
+| `tags_match` | string | No | Legacy shorthand for `trigger.tags_match` |
 | `trigger_refresh_after_consolidation` | boolean | No | Auto-refresh after consolidation. Only set when you want to change this setting |
+
+---
+
+### Trigger settings
+
+`trigger` carries a mental model's (or page's) refresh policy: **when**
+it rebuilds itself and **what** it rebuilds from. It accepts every field the HTTP
+API accepts, so anything you can configure through `PATCH /mental_models/{id}`
+you can also configure from an agent over MCP.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `mode` | string | `full` regenerates the content from scratch on each refresh; `delta` makes surgical edits, preserving unchanged sections byte-for-byte. Delta falls back to full when there is no existing content or the source query changed |
+| `refresh_after_consolidation` | boolean | Rebuild after each memory consolidation |
+| `refresh_cron` | string | UTC five-field cron, e.g. `0 3 * * *` for daily at 03:00 UTC. Only runs when the model is stale, so an unchanged scope costs no LLM call |
+| `full_refresh_cron` | string | UTC five-field cron for a scheduled **full** refresh of a delta model, e.g. `0 3 * * 0`. Independent of the two triggers above; skipped when no refresh ran since the last full one |
+| `min_refresh_interval_seconds` | integer | Floor between two *automatic* refreshes. Triggers arriving sooner fold into one queued refresh, so a burst of retains costs one rebuild. Explicit refreshes ignore it |
+| `fact_types` | list[string] | Which of `world`, `experience`, `observation` the refresh retrieves. Omit for all three |
+| `exclude_mental_models` | boolean | Exclude **all** mental models from the refresh, so a model never reflects on its siblings |
+| `exclude_mental_model_ids` | list[string] | Exclude specific mental models by ID |
+| `tags_match` | string | How the model's tags select memories: `any`, `all`, `any_strict`, `all_strict`, `exact` |
+| `tag_groups` | list[object] | Compound boolean tag expressions used *instead of* the model's flat tags |
+| `include_chunks` | boolean | Whether the refresh's internal recall returns raw chunk text |
+| `recall_max_tokens` | integer | Token budget for facts from the refresh's internal recall |
+| `recall_chunks_max_tokens` | integer | Token budget for raw chunks from the refresh's internal recall |
+| `budget` | string | How many agent steps a refresh may spend, as a multiple of the server's reflect iteration limit: `low` halves it, `mid` keeps it, `high` doubles it. Omit for `mid` |
+| `response_schema` | object | JSON Schema for structured output, stored alongside the markdown under `reflect_response.structured_output` |
+| `keep_trace` | boolean | Record how each refresh reached its result under `reflect_response.trace`. The only way to diagnose a cron- or consolidation-driven refresh after the fact |
+
+`refresh_after_consolidation` and `refresh_cron` are **mutually exclusive** — a
+model refreshes either after consolidation or on a schedule, never both. Setting
+one clears the other.
+
+**On create**, omitted fields take the engine defaults (`mode: full`, no
+schedule, all fact types); for a page they take the page defaults
+(`mode: delta`, observation-only, auto-refresh, siblings excluded).
+
+**On update, `trigger` is a patch**: only the fields you send change, so putting
+a model on a cron schedule keeps its `fact_types` and `mode`. Send an explicit
+`null` to clear a nullable setting. Read the current policy back with
+`get_mental_model` (detail `content` or `full`) if you want to inspect before
+changing.
+
+```json
+{
+  "name": "update_mental_model",
+  "arguments": {
+    "mental_model_id": "team-conventions",
+    "trigger": { "refresh_cron": "0 3 * * *", "fact_types": ["observation"] }
+  }
+}
+```
 
 ---
 
@@ -376,7 +464,15 @@ Clear a mental model's content while keeping its definition. After clearing, cal
 
 ### list_banks (multi-bank mode only)
 
-List all available memory banks.
+List available memory banks, most recently written first. The response carries the
+total number of matching banks alongside the page, so large deployments can be
+walked with `offset`.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `query` | string | No | Case-insensitive substring matched against bank ID and name |
+| `limit` | integer | No | Maximum number of banks to return (default: 100) |
+| `offset` | integer | No | Number of banks to skip (default: 0) |
 
 ---
 
@@ -394,11 +490,13 @@ Create a new memory bank or retrieve an existing one.
 
 ### list_directives
 
-List all directives in a bank. Directives are instructions that guide how the memory system processes and responds to queries.
+List directives in a bank. This management tool does not use reflect's
+directive-isolation behavior: omitting `tags` lists every directive, including
+tagged directives.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `tags` | list[string] | No | Filter directives by tags |
+| `tags` | list[string] | No | Filter using `any` matching. When present, returns untagged/global directives plus directives sharing at least one tag. When omitted or empty, returns all directives |
 | `active_only` | boolean | No | Only return active directives (default: `true`) |
 
 ---
@@ -413,7 +511,7 @@ Create a new directive in a bank.
 | `content` | string | Yes | The directive content/instruction |
 | `priority` | integer | No | Priority level (higher = more important) |
 | `is_active` | boolean | No | Whether the directive is active (default: `true`) |
-| `tags` | list[string] | No | Tags for organizing directives |
+| `tags` | list[string] | No | Execution scope for the directive. Empty/omitted (default) means global; non-empty means reflect must use a matching tag scope |
 
 ---
 
@@ -458,6 +556,7 @@ List documents that have been ingested into the memory bank.
 |-----------|------|----------|-------------|
 | `q` | string | No | Search query to filter documents |
 | `limit` | integer | No | Maximum number of results (default: 100) |
+| `offset` | integer | No | Number of results to skip for pagination (default: 0) |
 
 ---
 
@@ -483,12 +582,15 @@ Delete a document and all memories linked to it.
 
 ### list_operations
 
-List async operations (retain processing, mental model refresh, etc.) with optional status filtering.
+List async operations (retain processing, mental model refresh, etc.) with optional status and type filtering.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `status` | string | No | Filter by status: `pending`, `running`, `completed`, `failed`, `cancelled` |
-| `limit` | integer | No | Maximum number of results (default: 100) |
+| `type` | string | No | Filter by type: `retain`, `consolidation`, `refresh_mental_model`, `file_convert_retain`, `webhook_delivery` |
+| `limit` | integer | No | Maximum number of results, 1–100 (default: 20) |
+| `offset` | integer | No | Number of results to skip for pagination (default: 0) |
+| `exclude_parents` | boolean | No | Exclude parent batch operations (default: false) |
 
 ---
 
@@ -520,6 +622,7 @@ List all unique tags used in a bank, optionally filtered by pattern.
 |-----------|------|----------|-------------|
 | `q` | string | No | Glob pattern to filter tags (e.g., `project:*`) |
 | `limit` | integer | No | Maximum number of results (default: 100) |
+| `offset` | integer | No | Number of results to skip for pagination (default: 0) |
 
 ---
 
@@ -549,7 +652,7 @@ The `config_updates` object accepts any bank-configurable field by its Python fi
 
 - `reflect_mission` — mission/context for Reflect operations
 - `retain_mission` — steers what gets extracted during `retain()`
-- `retain_extraction_mode` — `concise` (default), `verbose`, or `custom`
+- `retain_extraction_mode` — `concise` (default), `verbose`, `custom`, `verbatim`, or `chunks`
 - `retain_custom_instructions` — custom extraction prompt (active when mode is `custom`)
 - `retain_chunk_size` — target maximum characters for each content chunk
 - `retain_structured_chunk_size` — maximum characters for a single JSONL line or conversation turn to keep whole
@@ -562,6 +665,7 @@ The `config_updates` object accepts any bank-configurable field by its Python fi
 - `entity_labels` — controlled vocabulary for entity classification
 - `entities_allow_free_form` — allow labels outside `entity_labels`
 - `recall_include_chunks` — include raw chunks in recall results
+- `recall_prefer_observations` — default `prefer_observations` for recall calls that omit it
 - `recall_max_tokens` — max tokens for recall results
 - `mcp_enabled_tools` — tool allowlist for this bank
 
@@ -580,6 +684,120 @@ Clear all memories from a bank without deleting the bank itself. Optionally filt
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `type` | string | No | Fact type to clear: `world`, `experience`, or `observation`. If not specified, clears all |
+
+---
+
+### get_page_tree
+
+Browse the bank's pages as a nested tree of folders and pages. Each page reports `is_stale`: `false` means it is provably up to date, `true` means the bank has been written to since the page last refreshed.
+
+---
+
+### search_pages
+
+Find pages by relevance (hybrid BM25 + vector search over page names and content). Returns ranked pages with a snippet each.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `query` | string | Yes | What to search for |
+| `limit` | integer | No | Maximum pages to return, 1–50 (default: 10) |
+
+---
+
+### get_page
+
+Read a page as a markdown document (YAML frontmatter + synthesized body).
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `page_id` | string | Yes | The ID of the page to read (a `kp-...` node id) |
+
+---
+
+### create_page_folder
+
+Create a folder for pages. Folders group pages and hold no content of their own.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `name` | string | Yes | Folder name |
+| `parent_id` | string | No | Parent folder id (a `kf-...` node id). Omit to create at the top level |
+
+---
+
+### create_page
+
+Create a page — a living document whose content is synthesized from the bank's memories by running `source_query`. Content is generated asynchronously; use the returned `operation_id` to track completion.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `name` | string | Yes | Page name (unique within its folder) |
+| `source_query` | string | Yes | The question this page answers and rebuilds itself from |
+| `parent_id` | string | No | Parent folder id (a `kf-...` node id). Omit to create at the top level |
+| `tags` | array | No | Tags scoping which memories the page is built from |
+| `max_tokens` | integer | No | Maximum tokens for the generated content (default: 4096) |
+| `trigger` | object | No | Refresh policy — see [Trigger settings](#trigger-settings). Omitted fields keep the page defaults: `delta` rebuilds from consolidated observations after each consolidation, ignoring sibling pages |
+| `refresh_after_consolidation` | boolean | No | Legacy shorthand for `trigger.refresh_after_consolidation` |
+
+Set `trigger.refresh_cron` to move a page off consolidation-driven rebuilds and
+onto a fixed UTC schedule — the two are mutually exclusive, so the cron clears
+the auto-refresh while leaving the page's `mode` and `fact_types` alone.
+
+---
+
+### update_page_node
+
+Rename or move a folder/page, and/or update a page's options. Only the arguments you pass are changed. Changing `source_query` schedules an async refresh so the page rebuilds against the new question.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `node_id` | string | Yes | The folder (`kf-...`) or page (`kp-...`) to update |
+| `name` | string | No | New name for the node |
+| `parent_id` | string | No | Folder id to move the node into, or `"root"` to move it to the top level |
+| `source_query` | string | No | Pages only — the new question the page answers |
+| `tags` | array | No | Pages only — replacement tag list (pass `[]` to clear) |
+| `max_tokens` | integer | No | Pages only — new maximum tokens for the generated content |
+| `trigger` | object | No | Pages only — refresh-policy fields to change; see [Trigger settings](#trigger-settings). This is a patch: omitted fields keep their current values |
+| `refresh_after_consolidation` | boolean | No | Pages only — legacy shorthand for `trigger.refresh_after_consolidation` |
+
+---
+
+### delete_page_node
+
+Delete a folder or page and its whole subtree. Each deleted page takes its backing mental model with it.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `node_id` | string | Yes | The folder (`kf-...`) or page (`kp-...`) to delete |
+
+:::note
+Exporting pages is deliberately not an MCP tool — it returns the whole
+bank as a single markdown bundle. Use the HTTP endpoint
+`GET /v1/default/banks/{bank_id}/pages/export` instead.
+:::
+
+---
+
+## Knowledge-Bank Tools
+
+These work on a [knowledge bank](./knowledge-banks), and answer with the same JSON as its HTTP API. Connect to `/mcp/kb/{bank_id}/` for one knowledge bank, or to `/mcp/`, where each takes an optional `bank_id`. Authentication and the operation validator apply as on the HTTP API. They are hidden when `HINDSIGHT_API_ENABLE_KB` is off.
+
+| Tool | What it does |
+|------|--------------|
+| `list_knowledge_banks` | Lists knowledge banks, newest first (`query`, `limit`, `offset`). Multi-bank mode only |
+| `create_knowledge_bank` | Creates a knowledge bank, or returns it if it exists (`bank_id`). Multi-bank mode only |
+| `get_knowledge_bank` | Document and passage counts, by status and media type |
+| `delete_knowledge_bank` | Deletes the bank and every document in it |
+| `search_knowledge_bank` | Finds passages by meaning (`query`, `max_tokens`, `budget`, `tags`, `tags_match`, `tag_groups`, `document_ids`, `media_types`, `enable_reranking`) |
+| `ingest_knowledge_text` | Adds a text or markdown document and returns once it is searchable (`text`, `document_id`, `filename`, `tags`, `strategy`) |
+| `list_knowledge_documents` | Lists documents (`q`, `status`, `media_type`, `tags`, `limit`, `offset`) |
+| `get_knowledge_document` | A document with all its passages (`document_id`) |
+| `delete_knowledge_document` | Deletes a document, its passages and its file (`document_id`) |
+| `list_knowledge_tags` | The tags on the bank's documents, most used first (`q`, `limit`, `offset`) |
+
+:::note
+Uploading files, downloading a document's file or a passage's media, searching by image or video, search traces and per-bank ingest settings are HTTP only: use the [knowledge-bank API](./api/knowledge-banks).
+:::
 
 ---
 

@@ -1,8 +1,11 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { useTranslations } from "next-intl";
+import Link from "next/link";
 import { useBank } from "@/lib/bank-context";
+import { bankRoute } from "@/lib/bank-url";
+import { Hint } from "@/components/form-layout";
 import { useFeatures } from "@/lib/features-context";
 import { client, MentalModel } from "@/lib/api";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -13,6 +16,8 @@ import {
   Activity,
   Clock,
   Brain,
+  BookOpen,
+  ArrowRight,
   CheckCircle2,
   AlertCircle,
   XCircle,
@@ -20,6 +25,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import {
   Dialog,
   DialogContent,
@@ -62,6 +68,10 @@ export interface BankStats {
     temporal?: number;
     semantic?: number;
     entity?: number;
+    caused_by?: number;
+    causes?: number;
+    enables?: number;
+    prevents?: number;
   };
   pending_operations: number;
   failed_operations: number;
@@ -74,8 +84,12 @@ export interface BankStats {
   total_observations: number;
 }
 
-/** What the mental-models card reads — everything a `detail=metadata` list returns. */
-type MentalModelSummary = Pick<MentalModel, "id" | "name" | "last_refreshed_at">;
+/** What the mental-models card reads: the per-model staleness answer, nothing else.
+ * It also took the two refresh timestamps back when it derived staleness itself. */
+type MentalModelSummary = Pick<
+  MentalModel,
+  "is_stale" | "is_page" | "last_refreshed_at" | "last_refresh_failed_at"
+>;
 
 type Period = "1h" | "12h" | "1d" | "7d" | "30d" | "90d";
 const PERIODS: Period[] = ["1h", "12h", "1d", "7d", "30d", "90d"];
@@ -112,9 +126,20 @@ interface TimeseriesBucket {
 
 type FactKey = "world" | "experience" | "observation";
 
+/** Each memory type summed over the buckets so far, for the "Running total" view. */
+export function runningTotals<B extends Pick<TimeseriesBucket, FactKey>>(buckets: B[]): B[] {
+  const sum = { world: 0, experience: 0, observation: 0 };
+  return buckets.map((b) => {
+    sum.world += b.world || 0;
+    sum.experience += b.experience || 0;
+    sum.observation += b.observation || 0;
+    return { ...b, ...sum };
+  });
+}
+
 // Palette. Memory-type hues deliberately avoid the link-type hues (teal/blue/amber)
 // so the two distributions read as different dimensions.
-const CHART_COLORS = {
+export const CHART_COLORS = {
   primary: "var(--primary)",
   // Memory composition — modern violet / pink / indigo palette.
   // Picked to stay distinct from the link-type hues (teal/blue/amber).
@@ -125,6 +150,7 @@ const CHART_COLORS = {
   temporal: "#009296", // brand teal
   semantic: "#0074d9", // brand blue
   entity: "#f59e0b", // brand amber
+  causal: "#8b5cf6", // violet-500, matching the graph view
   // Status
   success: "var(--chart-5)",
   warning: "var(--chart-4)",
@@ -134,13 +160,21 @@ const CHART_COLORS = {
   border: "var(--border)",
 };
 
+const CAUSAL_LINK_TYPES = ["caused_by", "causes", "enables", "prevents"] as const;
+
+export function getCausalLinkCount(linkCounts: BankStats["links_by_link_type"]): number {
+  // Retain writes caused_by, while transferred legacy banks may still contain the
+  // other three relationship names. The chart presents them as one causal family.
+  return CAUSAL_LINK_TYPES.reduce((total, linkType) => total + (linkCounts[linkType] ?? 0), 0);
+}
+
 const FACT_META: Record<FactKey, { label: string; color: string }> = {
   world: { label: "World", color: CHART_COLORS.world },
   experience: { label: "Experience", color: CHART_COLORS.experience },
   observation: { label: "Observations", color: CHART_COLORS.observation },
 };
 
-function formatCompact(n: number): string {
+export function formatCompact(n: number): string {
   if (n < 1000) return n.toString();
   if (n < 1_000_000) {
     const k = n / 1000;
@@ -169,7 +203,7 @@ type ChartTooltipProps = Partial<TooltipContentProps<number, string>> & {
   valueLabel?: string;
 };
 
-function ChartTooltip({ active, payload, label, valueLabel }: ChartTooltipProps) {
+export function ChartTooltip({ active, payload, label, valueLabel }: ChartTooltipProps) {
   if (!active || !payload || payload.length === 0) return null;
   return (
     <div className="rounded-lg border border-border/60 bg-popover/95 backdrop-blur-sm px-3 py-2 shadow-md">
@@ -233,7 +267,7 @@ function parseBucketIso(iso: string): Date {
   return new Date(/[+Z-]$/.test(iso) || /[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso}Z`);
 }
 
-function formatBucketLabel(iso: string, trunc: string): string {
+export function formatBucketLabel(iso: string, trunc: string): string {
   const d = parseBucketIso(iso);
   if (trunc === "day") {
     return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
@@ -241,7 +275,7 @@ function formatBucketLabel(iso: string, trunc: string): string {
   return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 }
 
-function formatBucketTooltip(iso: string, trunc: string): string {
+export function formatBucketTooltip(iso: string, trunc: string): string {
   const d = parseBucketIso(iso);
   if (trunc === "day") {
     return d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
@@ -291,9 +325,11 @@ interface DistributionItem {
   name: string;
   value: number;
   color: string;
+  /** Makes the legend entry a link (e.g. to the list filtered on it). */
+  href?: string;
 }
 
-function Distribution({
+export function Distribution({
   title,
   items,
   emptyLabel,
@@ -331,22 +367,40 @@ function Distribution({
               ))}
           </div>
           <div className="grid grid-cols-3 gap-3 text-sm">
-            {items.map((d) => (
-              <div key={d.name} className="space-y-0.5">
-                <div className="flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-[2px]" style={{ backgroundColor: d.color }} />
-                  <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">
-                    {d.name}
-                  </span>
+            {items.map((d) => {
+              const body = (
+                <>
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-2 h-2 rounded-[2px]" style={{ backgroundColor: d.color }} />
+                    <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-medium">
+                      {d.name}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-1.5">
+                    <CompactNumber
+                      value={d.value}
+                      className="text-base font-semibold tabular-nums"
+                    />
+                    <span className="text-[10px] text-muted-foreground tabular-nums">
+                      {total > 0 ? `${((d.value / total) * 100).toFixed(0)}%` : "0%"}
+                    </span>
+                  </div>
+                </>
+              );
+              return d.href ? (
+                <Link
+                  key={d.name}
+                  href={d.href}
+                  className="-m-1 block space-y-0.5 rounded p-1 hover:bg-muted"
+                >
+                  {body}
+                </Link>
+              ) : (
+                <div key={d.name} className="space-y-0.5">
+                  {body}
                 </div>
-                <div className="flex items-baseline gap-1.5">
-                  <CompactNumber value={d.value} className="text-base font-semibold tabular-nums" />
-                  <span className="text-[10px] text-muted-foreground tabular-nums">
-                    {total > 0 ? `${((d.value / total) * 100).toFixed(0)}%` : "0%"}
-                  </span>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </>
       )}
@@ -354,14 +408,20 @@ function Distribution({
   );
 }
 
-function InlineStat({
+export function InlineStat({
   icon: Icon,
   label,
   value,
+  display,
+  note,
 }: {
   icon: typeof Database;
   label: string;
   value: number;
+  /** Shown instead of the compact number (e.g. a byte size). */
+  display?: string;
+  /** A small line under the value (e.g. "2 in progress"). */
+  note?: React.ReactNode;
 }) {
   return (
     <div className="flex items-center gap-3 p-4">
@@ -370,10 +430,17 @@ function InlineStat({
       </div>
       <div className="flex-1 min-w-0">
         <p className="text-xs text-muted-foreground font-medium">{label}</p>
-        <CompactNumber
-          value={value}
-          className="text-2xl font-semibold text-foreground leading-tight tabular-nums block"
-        />
+        {display != null ? (
+          <span className="text-2xl font-semibold text-foreground leading-tight tabular-nums block">
+            {display}
+          </span>
+        ) : (
+          <CompactNumber
+            value={value}
+            className="text-2xl font-semibold text-foreground leading-tight tabular-nums block"
+          />
+        )}
+        {note}
       </div>
     </div>
   );
@@ -481,18 +548,46 @@ function OperationsCard({ byStatus }: { byStatus: Record<string, number> }) {
   );
 }
 
+/** Card title with a "View all" link to the page that lists what the card counts. */
+function StatCardHeader({
+  title,
+  href,
+  Icon,
+}: {
+  title: string;
+  href: string;
+  Icon?: typeof Brain;
+}) {
+  const tHome = useTranslations("home");
+  return (
+    <CardHeader className="pb-2">
+      <div className="flex items-center justify-between gap-2">
+        <CardTitle className="text-sm font-semibold flex items-center gap-2">
+          {Icon && <Icon className="w-3.5 h-3.5 text-muted-foreground" />}
+          {title}
+        </CardTitle>
+        <Link href={href} className="text-xs text-primary hover:underline flex items-center gap-1">
+          {tHome("viewAll")} <ArrowRight className="w-3 h-3" />
+        </Link>
+      </div>
+    </CardHeader>
+  );
+}
+
 function ConsolidationCard({
   done,
   pending,
   failed,
   total,
   lastConsolidatedAt,
+  href,
 }: {
   done: number;
   pending: number;
   failed: number;
   total: number;
   lastConsolidatedAt: string | null;
+  href: string;
 }) {
   const t = useTranslations("bankStats");
   const [failedOpen, setFailedOpen] = useState(false);
@@ -500,18 +595,17 @@ function ConsolidationCard({
 
   return (
     <Card>
-      <CardHeader className="pb-2">
-        <CardTitle className="text-sm font-semibold">{t("consolidation")}</CardTitle>
-      </CardHeader>
+      <StatCardHeader title={t("consolidation")} href={href} />
       <CardContent className="space-y-4">
         <ProgressRow done={done} total={total} doneColor={CHART_COLORS.success} />
-        <div className="grid grid-cols-4 gap-3 pt-1">
+        <div className="grid grid-cols-2 xl:grid-cols-4 gap-3 pt-1">
           <div className="space-y-0.5">
             <div className="flex items-center gap-1.5">
               <CheckCircle2 className="w-3 h-3 text-emerald-500" />
-              <span className="text-[10px] uppercase tracking-wider text-muted-foreground font-medium">
+              <span className="text-[10px] uppercase tracking-wider whitespace-nowrap text-muted-foreground font-medium">
                 {t("done")}
               </span>
+              <Hint text={t("hintConsolidationDone")} />
             </div>
             <CompactNumber
               value={done}
@@ -521,26 +615,17 @@ function ConsolidationCard({
           <div className="space-y-0.5">
             <div className="flex items-center gap-1.5">
               <AlertCircle className="w-3 h-3 text-amber-500" />
-              <span className="text-[10px] uppercase tracking-wider text-muted-foreground font-medium">
+              <span className="text-[10px] uppercase tracking-wider whitespace-nowrap text-muted-foreground font-medium">
                 {t("pending")}
               </span>
+              <Hint text={t("hintConsolidationPending")} />
             </div>
             <CompactNumber
               value={pending}
               className="text-base font-semibold tabular-nums text-foreground block"
             />
           </div>
-          <button
-            type="button"
-            onClick={() => hasFailed && setFailedOpen(true)}
-            disabled={!hasFailed}
-            className={`text-left space-y-0.5 rounded-md -mx-1 px-1 py-0.5 transition-colors ${
-              hasFailed
-                ? "cursor-pointer hover:bg-red-500/10 focus:outline-none focus:ring-2 focus:ring-red-500/40"
-                : "cursor-default"
-            }`}
-            title={hasFailed ? t("viewFailedMemoriesLabel") : undefined}
-          >
+          <div className="space-y-0.5">
             <div className="flex items-center gap-1.5">
               <XCircle
                 className={`w-3 h-3 ${
@@ -548,28 +633,42 @@ function ConsolidationCard({
                 }`}
               />
               <span
-                className={`text-[10px] uppercase tracking-wider font-medium ${
+                className={`text-[10px] uppercase tracking-wider whitespace-nowrap font-medium ${
                   hasFailed ? "text-red-600 dark:text-red-400" : "text-muted-foreground"
                 }`}
               >
                 {t("failed")}
               </span>
+              <Hint text={t("hintConsolidationFailed")} />
             </div>
-            <span
-              className={`text-base font-semibold tabular-nums block ${
-                hasFailed ? "text-red-600 dark:text-red-400" : "text-foreground"
+            <button
+              type="button"
+              onClick={() => hasFailed && setFailedOpen(true)}
+              disabled={!hasFailed}
+              className={`text-left rounded-md -mx-1 px-1 transition-colors ${
+                hasFailed
+                  ? "cursor-pointer hover:bg-red-500/10 focus:outline-none focus:ring-2 focus:ring-red-500/40"
+                  : "cursor-default"
               }`}
+              title={hasFailed ? t("viewFailedMemoriesLabel") : undefined}
             >
-              <CompactNumber value={failed} />
-              {hasFailed && <ExternalLink className="inline w-3 h-3 ml-1 opacity-70" />}
-            </span>
-          </button>
+              <span
+                className={`text-base font-semibold tabular-nums block ${
+                  hasFailed ? "text-red-600 dark:text-red-400" : "text-foreground"
+                }`}
+              >
+                <CompactNumber value={failed} />
+                {hasFailed && <ExternalLink className="inline w-3 h-3 ml-1 opacity-70" />}
+              </span>
+            </button>
+          </div>
           <div className="space-y-0.5">
             <div className="flex items-center gap-1.5">
               <Clock className="w-3 h-3 text-muted-foreground" />
-              <span className="text-[10px] uppercase tracking-wider text-muted-foreground font-medium">
+              <span className="text-[10px] uppercase tracking-wider whitespace-nowrap text-muted-foreground font-medium">
                 {t("last")}
               </span>
+              <Hint text={t("hintConsolidationLast")} />
             </div>
             <span className="text-base font-semibold text-foreground block leading-tight">
               {formatRelativeTime(lastConsolidatedAt, t as RelativeTimeTranslator)}
@@ -706,74 +805,117 @@ function FailedConsolidationsDialog({
   );
 }
 
+/** Freshness of a set of mental models — used for standalone models and for pages. */
 function MentalModelsCard({
   models,
-  lastMemoryWriteAt,
+  title,
+  emptyLabel,
+  Icon,
+  href,
+  hints,
 }: {
   models: MentalModelSummary[];
-  lastMemoryWriteAt: string | null;
+  title: string;
+  emptyLabel: string;
+  Icon: typeof Brain;
+  href: string;
+  /** What each number means, worded for this card's items. */
+  hints: { inSync: string; stale: string; failed: string; last: string };
 }) {
   const t = useTranslations("bankStats");
+  // The counts use the shared staleness vocabulary so the tile, the tree and the
+  // model dialog all say the same word for the same boolean.
+  const ts = useTranslations("staleness");
   const total = models.length;
-  // Freshness against the bank's last memory write, not the last consolidation:
-  // a model refreshed at or after it is provably current, whatever its tags.
-  // The other direction is only "may need refresh" — the write could have landed
-  // outside the model's scope, and confirming that costs a scan of the bank's
-  // memories per model, so the exact answer lives on the model's own dialog.
-  const lastWriteTime = lastMemoryWriteAt ? new Date(lastMemoryWriteAt).getTime() : 0;
-  const upToDate = models.filter((m) => {
-    if (!lastWriteTime) return true;
-    if (!m.last_refreshed_at) return false;
-    return new Date(m.last_refreshed_at).getTime() >= lastWriteTime;
-  }).length;
-  const mayNeedRefresh = total - upToDate;
+  // `is_stale` is the API's per-model answer, evaluated against that model's own
+  // tags and fact types — the same check that decides whether a scheduled refresh
+  // does any work. This card used to derive it here by comparing each model's
+  // last_memory_seen_at against the bank-wide last write, which flagged every model
+  // that had not read the newest memory in the bank even when that memory was
+  // nowhere near its scope, and stayed that way for as long as the model's own
+  // scope was quiet.
+  const stale = models.filter((m) => m.is_stale).length;
+  const inSync = total - stale;
+  // A failed last refresh pauses the automatic triggers for that model until it is
+  // refreshed by hand, so it is worth seeing even when the model is not stale.
+  const failed = models.filter((m) => m.last_refresh_failed_at).length;
+  const hasFailed = failed > 0;
+  const lastRefreshedAt = models.reduce<string | null>(
+    (latest, m) =>
+      m.last_refreshed_at && (!latest || m.last_refreshed_at > latest)
+        ? m.last_refreshed_at
+        : latest,
+    null
+  );
 
   return (
     <Card>
-      <CardHeader className="pb-2">
-        <CardTitle className="text-sm font-semibold flex items-center gap-2">
-          <Brain className="w-3.5 h-3.5 text-muted-foreground" />
-          {t("mentalModels")}
-        </CardTitle>
-      </CardHeader>
+      <StatCardHeader title={title} href={href} Icon={Icon} />
       <CardContent className="space-y-4">
         {total === 0 ? (
-          <div className="text-sm text-muted-foreground py-4">{t("noMentalModels")}</div>
+          <div className="text-sm text-muted-foreground py-4">{emptyLabel}</div>
         ) : (
           <>
-            <ProgressRow done={upToDate} total={total} doneColor={CHART_COLORS.success} />
-            <div className="grid grid-cols-3 gap-3 pt-1">
+            <ProgressRow done={inSync} total={total} doneColor={CHART_COLORS.success} />
+            <div className="grid grid-cols-2 xl:grid-cols-4 gap-3 pt-1">
               <div className="space-y-0.5">
                 <div className="flex items-center gap-1.5">
                   <CheckCircle2 className="w-3 h-3 text-emerald-500" />
-                  <span className="text-[10px] uppercase tracking-wider text-muted-foreground font-medium">
-                    {t("upToDate")}
+                  <span className="text-[10px] uppercase tracking-wider whitespace-nowrap text-muted-foreground font-medium">
+                    {ts("inSync")}
                   </span>
+                  <Hint text={hints.inSync} />
                 </div>
                 <span className="text-base font-semibold tabular-nums text-foreground block">
-                  {upToDate}
+                  {inSync}
                 </span>
               </div>
               <div className="space-y-0.5">
                 <div className="flex items-center gap-1.5">
                   <AlertCircle className="w-3 h-3 text-amber-500" />
-                  <span className="text-[10px] uppercase tracking-wider text-muted-foreground font-medium">
-                    {t("mayNeedRefresh")}
+                  <span className="text-[10px] uppercase tracking-wider whitespace-nowrap text-muted-foreground font-medium">
+                    {ts("stale")}
                   </span>
+                  <Hint text={hints.stale} />
                 </div>
                 <span className="text-base font-semibold tabular-nums text-foreground block">
-                  {mayNeedRefresh}
+                  {stale}
                 </span>
               </div>
               <div className="space-y-0.5">
                 <div className="flex items-center gap-1.5">
-                  <Brain className="w-3 h-3 text-muted-foreground" />
-                  <span className="text-[10px] uppercase tracking-wider text-muted-foreground font-medium">
-                    {t("total")}
+                  <XCircle
+                    className={`w-3 h-3 ${
+                      hasFailed ? "text-red-600 dark:text-red-400" : "text-muted-foreground/50"
+                    }`}
+                  />
+                  <span
+                    className={`text-[10px] uppercase tracking-wider whitespace-nowrap font-medium ${
+                      hasFailed ? "text-red-600 dark:text-red-400" : "text-muted-foreground"
+                    }`}
+                  >
+                    {t("failed")}
                   </span>
+                  <Hint text={hints.failed} />
                 </div>
-                <span className="text-base font-semibold tabular-nums text-foreground block">
-                  {total}
+                <span
+                  className={`text-base font-semibold tabular-nums block ${
+                    hasFailed ? "text-red-600 dark:text-red-400" : "text-foreground"
+                  }`}
+                >
+                  {failed}
+                </span>
+              </div>
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-1.5">
+                  <Clock className="w-3 h-3 text-muted-foreground" />
+                  <span className="text-[10px] uppercase tracking-wider whitespace-nowrap text-muted-foreground font-medium">
+                    {t("last")}
+                  </span>
+                  <Hint text={hints.last} />
+                </div>
+                <span className="text-base font-semibold text-foreground block leading-tight">
+                  {formatRelativeTime(lastRefreshedAt, t as RelativeTimeTranslator)}
                 </span>
               </div>
             </div>
@@ -784,7 +926,7 @@ function MentalModelsCard({
   );
 }
 
-const AXIS_TICK_STYLE = {
+export const AXIS_TICK_STYLE = {
   fontSize: 11,
   fill: CHART_COLORS.mutedFg,
   fontWeight: 500,
@@ -860,6 +1002,11 @@ export function MemoryStoreCard({
                   value: stats.links_by_link_type?.entity || 0,
                   color: CHART_COLORS.entity,
                 },
+                {
+                  name: t("causal"),
+                  value: getCausalLinkCount(stats.links_by_link_type ?? {}),
+                  color: CHART_COLORS.causal,
+                },
               ]}
               emptyLabel={t("noLinksYet")}
             />
@@ -883,8 +1030,11 @@ export function MemoriesActivityChart({
   observationsEnabled: boolean;
 }) {
   const t = useTranslations("bankStats");
+  // The "Running total" label is the LLM Requests chart's, so both switches read the same.
+  const tLlm = useTranslations("llmRequestsView");
   const timeFieldLabels = getTimeFieldLabels(t as TimeFieldTranslator);
   const [period, setPeriod] = useState<Period>("7d");
+  const [cumulative, setCumulative] = useState(false);
   const [timeField, setTimeField] = useState<TimeField>("created_at");
   const [timeseries, setTimeseries] = useState<{ trunc: string; buckets: TimeseriesBucket[] }>({
     trunc: "day",
@@ -901,7 +1051,10 @@ export function MemoriesActivityChart({
     const load = async () => {
       try {
         const data = await client.getMemoriesTimeseries(bankId, period, timeField);
-        setTimeseries({ trunc: data.trunc, buckets: data.buckets || [] });
+        const next = { trunc: data.trunc, buckets: data.buckets || [] };
+        // A poll that brings nothing new keeps the same object, so the chart
+        // only animates on a real change.
+        setTimeseries((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
       } catch (error) {
         console.error("Error loading memories timeseries:", error);
       }
@@ -914,12 +1067,16 @@ export function MemoriesActivityChart({
   const factSeries: FactKey[] = observationsEnabled
     ? ["world", "experience", "observation"]
     : ["world", "experience"];
-  const chartData = timeseries.buckets.map((b) => ({
-    ...b,
-    label: formatBucketLabel(b.time, timeseries.trunc),
-    tooltipLabel: formatBucketTooltip(b.time, timeseries.trunc),
-  }));
-  const ingestedTotal = chartData.reduce(
+  const chartData = useMemo(() => {
+    const rows = timeseries.buckets.map((b) => ({
+      ...b,
+      label: formatBucketLabel(b.time, timeseries.trunc),
+      tooltipLabel: formatBucketTooltip(b.time, timeseries.trunc),
+    }));
+    return cumulative ? runningTotals(rows) : rows;
+  }, [timeseries, cumulative]);
+  // The period's total, whichever view is on.
+  const ingestedTotal = timeseries.buckets.reduce(
     (sum, b) => sum + factSeries.reduce((s, k) => s + (enabledSeries[k] ? b[k] || 0 : 0), 0),
     0
   );
@@ -971,8 +1128,8 @@ export function MemoriesActivityChart({
             </button>
           ))}
         </div>
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             {factSeries.map((k) => {
               const meta = FACT_META[k];
               const on = enabledSeries[k];
@@ -995,9 +1152,15 @@ export function MemoriesActivityChart({
               );
             })}
           </div>
-          <span className="text-xs text-muted-foreground tabular-nums">
-            <CompactNumber value={ingestedTotal} /> {t("totalSuffix")}
-          </span>
+          <div className="flex items-center gap-3">
+            <label className="flex items-center gap-2 cursor-pointer text-[11px]">
+              <Switch checked={cumulative} onCheckedChange={setCumulative} />
+              <span className="text-muted-foreground">{tLlm("runningTotal")}</span>
+            </label>
+            <span className="text-xs text-muted-foreground tabular-nums">
+              <CompactNumber value={ingestedTotal} /> {t("totalSuffix")}
+            </span>
+          </div>
         </div>
       </CardHeader>
       <CardContent>
@@ -1055,7 +1218,6 @@ export function MemoriesActivityChart({
                       stroke={FACT_META[k].color}
                       strokeWidth={2}
                       fill={`url(#grad-${k})`}
-                      isAnimationActive={false}
                     />
                   ) : null
                 )}
@@ -1084,12 +1246,13 @@ export function BankStatsView() {
     try {
       const [statsData, mentalModelsData] = await Promise.all([
         client.getBankStats(currentBank),
-        // The card needs names and refresh times only, and this reloads every few
-        // seconds — metadata keeps the stored reflect payloads off the wire.
-        client.listMentalModels(currentBank, { detail: "metadata" }),
+        // The card counts every model's freshness, so it needs the whole set, not
+        // the first page. It reloads every few seconds — metadata keeps the stored
+        // reflect payloads off the wire.
+        client.listAllMentalModels(currentBank, { detail: "metadata" }),
       ]);
       setStats(statsData as BankStats);
-      setMentalModels(mentalModelsData.items || []);
+      setMentalModels(mentalModelsData);
     } catch (error) {
       console.error("Error loading bank stats:", error);
     } finally {
@@ -1113,9 +1276,15 @@ export function BankStatsView() {
     );
   }
 
-  if (!stats) return null;
+  if (!stats || !currentBank) return null;
 
-  const consolidatedDone = Math.max(0, stats.total_nodes - stats.pending_consolidation);
+  // Done / pending / failed are shown side by side and must not overlap: the API's
+  // pending_consolidation already excludes permanently failed memories, so those are
+  // subtracted here too rather than being counted as done.
+  const consolidatedDone = Math.max(
+    0,
+    stats.total_nodes - stats.pending_consolidation - (stats.failed_consolidation ?? 0)
+  );
 
   return (
     <div className="space-y-8">
@@ -1125,18 +1294,44 @@ export function BankStatsView() {
         <MemoryStoreCard stats={stats} observationsEnabled={observationsEnabled} />
       </section>
 
-      {/* CONSOLIDATION */}
+      {/* SYNTHESIS — consolidation, mental models, pages */}
       <section>
-        <SectionHeading>{t("consolidation")}</SectionHeading>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <SectionHeading>{t("synthesisSection")}</SectionHeading>
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           <ConsolidationCard
             done={consolidatedDone}
             pending={stats.pending_consolidation}
             failed={stats.failed_consolidation ?? 0}
             total={stats.total_nodes}
             lastConsolidatedAt={stats.last_consolidated_at}
+            href={bankRoute(currentBank, "?view=data&subTab=observations")}
           />
-          <MentalModelsCard models={mentalModels} lastMemoryWriteAt={stats.last_memory_write_at} />
+          <MentalModelsCard
+            models={mentalModels.filter((m) => !m.is_page)}
+            title={t("mentalModels")}
+            emptyLabel={t("noMentalModels")}
+            Icon={Brain}
+            href={bankRoute(currentBank, "?view=pages&pagesTab=models")}
+            hints={{
+              inSync: t("hintModelsInSync"),
+              stale: t("hintModelsStale"),
+              failed: t("hintModelsFailed"),
+              last: t("hintModelsLast"),
+            }}
+          />
+          <MentalModelsCard
+            models={mentalModels.filter((m) => m.is_page)}
+            title={t("pages")}
+            emptyLabel={t("noPages")}
+            Icon={BookOpen}
+            href={bankRoute(currentBank, "?view=pages&pagesTab=pages")}
+            hints={{
+              inSync: t("hintPagesInSync"),
+              stale: t("hintPagesStale"),
+              failed: t("hintPagesFailed"),
+              last: t("hintPagesLast"),
+            }}
+          />
         </div>
       </section>
 

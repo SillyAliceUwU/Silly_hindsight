@@ -133,6 +133,18 @@ The local server exposes the full tool set (29 tools in multi-bank mode, 26 in s
 | `list_banks` | List all memory banks (multi-bank only) |
 | `create_bank` | Create or configure a memory bank (multi-bank only) |
 
+**Pages**
+
+| Tool | Description |
+|------|-------------|
+| `get_page_tree` | Browse the folder/page tree |
+| `search_pages` | Hybrid search over pages |
+| `get_page` | Read a page as a markdown document |
+| `create_page_folder` | Create a folder |
+| `create_page` | Create a page (a living document over the bank's memories) |
+| `update_page_node` | Rename/move a node or update a page's options |
+| `delete_page_node` | Delete a folder or page and its subtree |
+
 For detailed parameter documentation, see the [MCP Server reference](/developer/mcp-server#available-tools).
 
 ## Environment Variables
@@ -143,7 +155,7 @@ All standard [Hindsight configuration variables](/developer/configuration) are s
 |----------|----------|---------|-------------|
 | `HINDSIGHT_API_LLM_API_KEY` | Yes* | — | API key for your LLM provider |
 | `HINDSIGHT_API_LLM_PROVIDER` | No | `openai` | LLM provider (`openai`, `anthropic`, `ollama`, etc.) |
-| `HINDSIGHT_API_LLM_MODEL` | No | `gpt-4o-mini` | Model name |
+| `HINDSIGHT_API_LLM_MODEL` | No | `gpt-5-nano` | Model name |
 | `HINDSIGHT_API_DATABASE_URL` | No | `pg0://hindsight-mcp` | Override the database URL |
 | `HINDSIGHT_API_PORT` | No | `8888` | Port to listen on |
 | `HINDSIGHT_API_LOG_LEVEL` | No | `info` | Log level |

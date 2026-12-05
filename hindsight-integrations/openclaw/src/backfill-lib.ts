@@ -1,8 +1,15 @@
 import { homedir } from "os";
 import { dirname, join, resolve } from "path";
 import { readFileSync, existsSync, mkdirSync, writeFileSync, readdirSync } from "fs";
-import { deriveBankId, prepareRetentionTranscript } from "./index.js";
+import { deriveBankId, isOperationalSessionKey, prepareRetentionTranscript } from "./index.js";
+import { compileSessionPatterns, matchesSessionPattern } from "./session-patterns.js";
 import type { PluginConfig, PluginHookAgentContext } from "./types.js";
+import { parseSessionFile } from "./session-file.js";
+import type { ParsedSessionFile, SessionMessage } from "./session-file.js";
+
+// Re-exported: these used to live here and callers import them from this module.
+export { parseSessionFile };
+export type { ParsedSessionFile, SessionMessage };
 
 export interface BackfillCliOptions {
   openclawRoot: string;
@@ -11,20 +18,6 @@ export interface BackfillCliOptions {
   limit?: number;
   bankStrategy: "mirror-config" | "agent" | "fixed";
   fixedBank?: string;
-}
-
-export interface SessionMessage {
-  role: "user" | "assistant" | "system" | "tool";
-  content: string | Array<{ type?: string; text?: string }>;
-}
-
-export interface ParsedSessionFile {
-  filePath: string;
-  agentId: string;
-  sessionId: string;
-  sessionKey?: string;
-  startedAt?: string;
-  messages: SessionMessage[];
 }
 
 export interface BackfillPlanEntry {
@@ -87,80 +80,6 @@ export function loadPluginConfigFromOpenClawRoot(openclawRoot: string): PluginCo
   return {
     ...DEFAULT_PLUGIN_CONFIG,
     ...(raw.plugins?.entries?.["hindsight-openclaw"]?.config || {}),
-  };
-}
-
-function extractTextContent(content: unknown): string {
-  if (typeof content === "string") {
-    return content;
-  }
-  if (Array.isArray(content)) {
-    return content
-      .filter(
-        (block): block is { type?: string; text?: string } => !!block && typeof block === "object"
-      )
-      .filter((block) => block.type === "text" && typeof block.text === "string")
-      .map((block) => block.text || "")
-      .join("\n");
-  }
-  return "";
-}
-
-function readJsonLines(filePath: string): unknown[] {
-  const content = readFileSync(filePath, "utf8");
-  return content
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => JSON.parse(line));
-}
-
-export function parseSessionFile(filePath: string, agentId: string): ParsedSessionFile {
-  const records = readJsonLines(filePath) as Array<Record<string, any>>;
-  let sessionId =
-    filePath
-      .split("/")
-      .pop()
-      ?.replace(/\.jsonl$/, "") || "session";
-  let sessionKey: string | undefined;
-  let startedAt: string | undefined;
-  const messages: SessionMessage[] = [];
-
-  for (const record of records) {
-    if (record.type === "session") {
-      sessionId = typeof record.id === "string" ? record.id : sessionId;
-      startedAt = typeof record.timestamp === "string" ? record.timestamp : startedAt;
-      sessionKey = typeof record.sessionKey === "string" ? record.sessionKey : sessionKey;
-      continue;
-    }
-    if (record.type !== "message" || !record.message || typeof record.message !== "object") {
-      continue;
-    }
-    const message = record.message as Record<string, unknown>;
-    const role = message.role;
-    if (role !== "user" && role !== "assistant" && role !== "system" && role !== "tool") {
-      continue;
-    }
-    const text = extractTextContent(message.content);
-    if (!text.trim()) {
-      continue;
-    }
-    messages.push({
-      role,
-      content: typeof message.content === "string" ? message.content : [{ type: "text", text }],
-    });
-    if (!sessionKey && typeof record.sessionKey === "string") {
-      sessionKey = record.sessionKey;
-    }
-  }
-
-  return {
-    filePath,
-    agentId,
-    sessionId,
-    sessionKey,
-    startedAt,
-    messages,
   };
 }
 
@@ -235,20 +154,128 @@ export function stableDocumentId(session: ParsedSessionFile, bankId: string): st
   return `backfill::${bankId}::${session.agentId}::${session.sessionId}`;
 }
 
+/** Calls one OpenClaw Gateway method and returns its JSON result. */
+export type GatewayCall = (method: string, params: Record<string, unknown>) => Promise<unknown>;
+
+interface GatewaySessionRow {
+  key?: string;
+  agentId?: string;
+  sessionId?: string;
+  /** Epoch milliseconds. */
+  startedAt?: number;
+}
+
+interface GatewayHistoryPage {
+  messages?: Array<{ __openclaw?: { seq?: number } }>;
+  hasMore?: boolean | null;
+  nextOffset?: number | null;
+}
+
+// chat.history refuses a limit above 1000.
+const HISTORY_PAGE = 1000;
+const SESSIONS_PAGE = 200;
+
+/**
+ * Read every session through the Gateway (`sessions.list` + `chat.history`).
+ *
+ * OpenClaw 2026.10+ keeps transcripts in its own database (SQLite by default,
+ * PostgreSQL when configured), so `sessions/*.jsonl` is empty there and the file
+ * reader found nothing (#5569). These Gateway calls are OpenClaw's documented,
+ * store-agnostic way to read them. History comes in the same message shape the
+ * live `agent_end` hook gets, so it goes through the same transcript builder.
+ */
+export async function readGatewaySessions(
+  call: GatewayCall,
+  selectedAgents?: Set<string>
+): Promise<ParsedSessionFile[]> {
+  const rows: GatewaySessionRow[] = [];
+  for (let offset = 0; ; ) {
+    const page = (await call("sessions.list", { limit: SESSIONS_PAGE, offset })) as {
+      sessions?: GatewaySessionRow[];
+      hasMore?: boolean;
+      nextOffset?: number | null;
+    };
+    rows.push(...(page.sessions ?? []));
+    if (!page.hasMore || typeof page.nextOffset !== "number") break;
+    offset = page.nextOffset;
+  }
+
+  const wanted = rows.filter(
+    (row): row is GatewaySessionRow & { key: string; agentId: string } =>
+      !!row.key && !!row.agentId && (!selectedAgents || selectedAgents.has(row.agentId))
+  );
+  const readOne = async (row: { key: string; agentId: string } & GatewaySessionRow) => {
+    // Pages run newest first; seq puts the whole history back in order.
+    const messages: Array<{ __openclaw?: { seq?: number } }> = [];
+    for (let offset = 0; ; ) {
+      const page = (await call("chat.history", {
+        sessionKey: row.key,
+        limit: HISTORY_PAGE,
+        offset,
+      })) as GatewayHistoryPage;
+      messages.push(...(page.messages ?? []));
+      if (!page.hasMore || typeof page.nextOffset !== "number") break;
+      offset = page.nextOffset;
+    }
+    messages.sort((a, b) => (a.__openclaw?.seq ?? 0) - (b.__openclaw?.seq ?? 0));
+    return {
+      filePath: `gateway:${row.key}`,
+      agentId: row.agentId,
+      sessionId: row.sessionId || row.key,
+      sessionKey: row.key,
+      startedAt:
+        typeof row.startedAt === "number" ? new Date(row.startedAt).toISOString() : undefined,
+      messages: messages as unknown as SessionMessage[],
+    };
+  };
+  // Each call spawns the openclaw CLI (seconds each), so read a few at once.
+  // ponytail: fixed batches of 4; a worker pool only if big gateways need it.
+  const sessions: ParsedSessionFile[] = [];
+  for (let i = 0; i < wanted.length; i += 4) {
+    sessions.push(...(await Promise.all(wanted.slice(i, i + 4).map(readOne))));
+  }
+  return sessions;
+}
+
+/**
+ * Build the import plan. `sessions` are the ones read from the Gateway; without
+ * them, the `*.jsonl` files under the OpenClaw root are read instead.
+ */
 export function buildBackfillPlan(
   pluginConfig: PluginConfig,
-  opts: BackfillCliOptions
-): { entries: BackfillPlanEntry[]; discoveredSessions: number; skippedEmpty: number } {
+  opts: BackfillCliOptions,
+  sessions?: ParsedSessionFile[]
+): {
+  entries: BackfillPlanEntry[];
+  discoveredSessions: number;
+  skippedEmpty: number;
+  skippedFiltered: number;
+} {
   const entries: BackfillPlanEntry[] = [];
   let discoveredSessions = 0;
   let skippedEmpty = 0;
+  let skippedFiltered = 0;
+  // The live hooks skip these sessions, so backfill does too: without this it
+  // imported every cron, heartbeat and subagent run (#5569).
+  const skipOperational = pluginConfig.skipOperationalSessions !== false;
+  const ignorePatterns = compileSessionPatterns(pluginConfig.ignoreSessionPatterns ?? []);
+  const candidates =
+    sessions ??
+    discoverSessionFiles(opts.openclawRoot, opts.includeArchive)
+      .filter((c) => !opts.selectedAgents || opts.selectedAgents.has(c.agentId))
+      .map((c) => parseSessionFile(c.filePath, c.agentId));
 
-  for (const candidate of discoverSessionFiles(opts.openclawRoot, opts.includeArchive)) {
-    if (opts.selectedAgents && !opts.selectedAgents.has(candidate.agentId)) {
+  for (const parsed of candidates) {
+    discoveredSessions += 1;
+    const key = parsed.sessionKey;
+    if (
+      key &&
+      ((skipOperational && isOperationalSessionKey(key)) ||
+        matchesSessionPattern(key, ignorePatterns))
+    ) {
+      skippedFiltered += 1;
       continue;
     }
-    discoveredSessions += 1;
-    const parsed = parseSessionFile(candidate.filePath, candidate.agentId);
     const retention = prepareRetentionTranscript(parsed.messages, pluginConfig, true);
     if (!retention) {
       skippedEmpty += 1;
@@ -270,7 +297,7 @@ export function buildBackfillPlan(
     }
   }
 
-  return { entries, discoveredSessions, skippedEmpty };
+  return { entries, discoveredSessions, skippedEmpty, skippedFiltered };
 }
 
 export function loadCheckpoint(checkpointPath: string): BackfillCheckpoint {

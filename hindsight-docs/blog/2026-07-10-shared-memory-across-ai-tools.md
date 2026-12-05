@@ -3,7 +3,7 @@ title: "One Memory, Three Surfaces: A Day With Cursor, OpenClaw, and Vapi"
 authors: [benfrank241]
 slug: "2026/07/10/shared-memory-across-ai-tools"
 date: 2026-07-10T12:00
-tags: [hindsight, agent-memory, cursor, openclaw, vapi, shared-memory, workflow]
+tags: [hindsight, agent-memory, cursor, openclaw, vapi, shared-memory, workflow, tutorial]
 description: "We pointed our code editor, our Slack agent, and our voice agent at one shared Hindsight memory. Here is a day in that workflow, and what actually changed."
 image: /img/blog/shared-memory-across-ai-tools.png
 hide_table_of_contents: true
@@ -72,7 +72,7 @@ If you already run more than one AI tool on a project, this is a same-afternoon 
 
 1. Install the Hindsight integration for each tool you use. Each recalls before it answers and retains as it works.
 2. Give them all the **same bank id**. In a repo, the editors align automatically; point the chat and voice agents at that same bank (for a per-conversation tool like OpenClaw, switch it to one static shared bank).
-3. Point them at [Hindsight Cloud](https://hindsight.vectorize.io) or a self-hosted server.
+3. Point them at [Hindsight Cloud](https://hindsight.ai) or a self-hosted server.
 
 Then make a decision in one tool and ask about it in another. The second tool already knows.
 

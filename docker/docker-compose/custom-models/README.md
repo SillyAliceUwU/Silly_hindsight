@@ -17,7 +17,7 @@ runtime dependency on HuggingFace).
   re-downloading models.
 
 If you're using the **default** local models, the published full image
-(`ghcr.io/vectorize-io/hindsight:latest`) already bakes them in — you don't
+(`images.hindsight.ai/hindsight:latest`) already bakes them in — you don't
 need this example.
 
 If you're using **external** providers (TEI, OpenAI, Cohere, ...) for
@@ -27,7 +27,7 @@ needed in the image.
 ## Quick start
 
 ```bash
-export OPENAI_API_KEY=sk-xxx
+export HINDSIGHT_API_LLM_API_KEY=sk-xxx
 
 docker compose -f docker/docker-compose/custom-models/docker-compose.yaml up --build
 ```

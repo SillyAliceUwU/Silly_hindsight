@@ -44,10 +44,18 @@ function options(): CliOptions {
     apiUrl: "http://unused",
     include: [],
     exclude: [],
+    excludeTags: [],
     vaultName: "V",
     prefixDocId: false,
     indexPath: join(root, ".idx.json"),
     watch: true,
+    identity: {
+      apiOrigin: "http://unused",
+      bankId: "b",
+      vaultPath: root,
+      vaultName: "V",
+      prefixDocId: false,
+    },
   };
 }
 

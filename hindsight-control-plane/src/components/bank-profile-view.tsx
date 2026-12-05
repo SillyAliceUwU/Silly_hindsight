@@ -167,10 +167,11 @@ export function BankProfileView({ hideReflectFields = false }: { hideReflectFiel
       try {
         const [statsData, directivesData] = await Promise.all([
           client.getBankStats(currentBank),
-          client.listDirectives(currentBank),
+          // The view lists every directive, so page past the endpoint's cap.
+          client.listAllDirectives(currentBank),
         ]);
         setStats(statsData as BankStats);
-        setDirectives(directivesData.items || []);
+        setDirectives(directivesData);
       } catch (error) {
         console.error("Error refreshing stats:", error);
       }
@@ -182,11 +183,11 @@ export function BankProfileView({ hideReflectFields = false }: { hideReflectFiel
       const [profileData, statsData, directivesData] = await Promise.all([
         client.getBankProfile(currentBank),
         client.getBankStats(currentBank),
-        client.listDirectives(currentBank),
+        client.listAllDirectives(currentBank),
       ]);
       setProfile(profileData);
       setStats(statsData as BankStats);
-      setDirectives(directivesData.items || []);
+      setDirectives(directivesData);
     } catch (error) {
       // Error toast is shown automatically by the API client interceptor
     } finally {
@@ -937,7 +938,7 @@ function DirectiveDetailPanel({
   const [showEditModal, setShowEditModal] = useState(false);
 
   return (
-    <div className="fixed right-0 top-0 h-screen w-1/2 bg-card border-l-2 border-rose-500 shadow-2xl z-50 overflow-y-auto animate-in slide-in-from-right duration-300 ease-out">
+    <div className="fixed right-0 top-0 h-dvh w-full md:w-1/2 bg-card border-l-2 border-rose-500 shadow-2xl z-50 overflow-y-auto animate-in slide-in-from-right duration-300 ease-out">
       <div className="p-6">
         {/* Header */}
         <div className="flex justify-between items-start mb-8 pb-5 border-b border-border">

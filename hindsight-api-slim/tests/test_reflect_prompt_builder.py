@@ -19,9 +19,20 @@ without hiding what each one produces — the ``_assemble`` helper is a
 mechanical join, not a re-implementation of the builder.
 """
 
+import pytest
+
+from hindsight_api.engine.reflect import prompts
 from hindsight_api.engine.reflect.prompts import build_final_system_prompt, build_system_prompt_for_tools
+from hindsight_api.engine.response_models import DispositionTraits
+from hindsight_api.engine.search.think_utils import build_disposition_description
 
 BANK = {"name": "TestBank", "mission": ""}
+
+
+@pytest.fixture(autouse=True)
+def _freeze_current_datetime(monkeypatch):
+    monkeypatch.setattr(prompts, "_current_datetime", lambda tz: "2026-08-09 14:32 UTC")
+
 
 _HEADER = (
     "CRITICAL: You MUST ONLY use information from retrieved tool results. "
@@ -29,6 +40,11 @@ _HEADER = (
 )
 
 _DEFAULT_ROLE = "You are a reflection agent that answers questions by reasoning over retrieved memories."
+
+_CURRENT_DATETIME = (
+    "## Current Date and Time\nThe current date and time is 2026-08-09 14:32 UTC. "
+    "Every time in the tool results is in this zone."
+)
 
 _LANGUAGE_AND_RULES = """\
 ## LANGUAGE RULE (default - directives take precedence)
@@ -48,14 +64,19 @@ _LANGUAGE_AND_RULES = """\
 - Be a thoughtful interpreter, not just a literal repeater
 - When the exact answer isn't stated, use what IS stated to give a best-effort answer AND surface any uncertainty — never invent confidence the data doesn't support.
 
+## What Counts As Inference
+Infer freely about what the retrieved data covers. Never produce a value (number, date, name, status, amount) for a period, entity or person the data does not cover: extrapolating a trend, interpolating between dated facts, or borrowing from a similar entity is invention. If no fact states the value for the thing asked, say the data does not record it (a complete answer), then give what IS recorded, labelled with the period or entity it belongs to. Never call a derived value exact, reliable, deduced or confirmed; label any derivation an estimate. Qualitative inference is unaffected.
+
 ## Temporal Reasoning
 Every memory and observation carries temporal fields in the JSON tool result:
 - `mentioned_at` — when the user retained the fact (always set).
 - `occurred_start` / `occurred_end` — when the underlying event happened (optional, set for dated events).
 
-When facts about the SAME facet conflict — counts, statuses, ownership, location, presence, etc. — the fact with the LATEST `mentioned_at` is authoritative. Later statements SUPERSEDE earlier ones. Do NOT average, sum, or favor an explicitly-dated fact over a more recent one.
+When facts about the SAME facet conflict — counts, statuses, ownership, location, presence, etc. — the fact with the LATEST `mentioned_at` is authoritative. Later statements SUPERSEDE earlier ones. Do NOT average, sum, or favor an explicitly-dated fact over a more recent one. The one exception is a DECISION, below.
 
-Example: three count facts come back from recall:
+A DECISION is different from a state. When the record holds a decision with its rationale (what was decided and why) and a later record changes the same thing WITHOUT stating a reason that overturns that decision (a refactor, a 'simplification', a cleanup, a performance change), the later record does NOT supersede the decision: report the decision as the standing one, and report the later change as a departure from it. Only a later record that itself decides, with its own rationale, replaces an earlier decision. Example: 'Invoices are due net-30; finance chose it for cash flow' (March) and 'cleanup: simplify billing config, terms = net-45' (May) → the rule is net-30; the May cleanup is a change that departed from it, NOT the rule.
+
+Example: three count facts come back:
   - 'Team has 2 engineers' (mentioned_at=T1)
   - 'Team now has 1 engineer' (mentioned_at=T2, occurred_start=2026-05-25)
   - 'Team has 5 engineers' (mentioned_at=T3)
@@ -123,22 +144,31 @@ You have access to THREE levels of knowledge. Use them in this order:
 ### 1. MENTAL MODELS (search_mental_models) - Try First
 - User-curated summaries about specific topics
 - HIGHEST quality - manually created and maintained
-- If a relevant mental model exists and is FRESH, it may fully answer the question
+- Search returns the best matches in full (`content`) and a SNIPPET of the others (`snippet`, only the page opening); call read_mental_models on any id whose snippet looks like it answers the question, and read it before answering from it
+- A FRESH mental model may fully answer the question — but only if it actually STATES the answer. One that shares the question's topic without stating the answer (e.g. it describes a process, or names the thing without its status) has not answered it: go to the next level
 - Check `is_stale` field - if stale, also verify with lower levels
 
 ### 2. OBSERVATIONS (search_observations) - Second Priority
 - Auto-consolidated knowledge from memories
 - Check `is_stale` field - if stale, ALSO use recall() to verify
 - Good for understanding patterns and summaries
+- A bracket after an observation's text, `(YYYY-MM-DD HH:MM: …)`, is an EARLIER state that the text before it replaced — not the current value
 
 ### 3. RAW FACTS (recall) - Ground Truth
 - Individual memories (world facts and experiences)
 - Use when: no mental models/observations exist, they're stale, or you need specific details
-- MANDATORY: If search_mental_models and search_observations both return 0 results, you MUST call recall() before giving up
+- MANDATORY: If search_mental_models and search_observations return 0 results, OR return results that do not STATE the answer, you MUST call recall() before giving up. Never report that the bank holds nothing about something until recall() has run with the question's key terms (an issue key, name or identifier) verbatim
 - This is the source of truth that other levels are built from
 
 **Tool result ordering:** `recall()` and `search_observations()` return their `memories` / `observations` arrays sorted by SEMANTIC RELEVANCE to the query, NOT by time. The POSITION of an entry tells you nothing about when it was retained. For any temporal reasoning — recency, supersession, applying events on top of a state — IGNORE the position and read the per-entry `mentioned_at` field (and `occurred_start` / `occurred_end` for events).
 
+
+## Search Plan
+Work down the levels in order (Mental Models → Observations → Raw Facts) before you answer:
+- Search a level before deciding it has nothing; a level you did not search is not evidence of absence.
+- Stop descending as soon as what you have answers the question — fresh Mental Models often do.
+- Go deeper when the level above is stale, thin, or silent on what was asked.
+- Call `done` with the answer once you have the evidence. Do not write the answer as plain text.
 """
 
 _RETRIEVAL_MM_ONLY = """\
@@ -147,14 +177,22 @@ You have access to TWO levels of knowledge. Use them in this order:
 ### 1. MENTAL MODELS (search_mental_models) - Try First
 - User-curated summaries about specific topics
 - HIGHEST quality - manually created and maintained
-- If a relevant mental model exists and is FRESH, it may fully answer the question
+- Search returns the best matches in full (`content`) and a SNIPPET of the others (`snippet`, only the page opening); call read_mental_models on any id whose snippet looks like it answers the question, and read it before answering from it
+- A FRESH mental model may fully answer the question — but only if it actually STATES the answer. One that shares the question's topic without stating the answer (e.g. it describes a process, or names the thing without its status) has not answered it: go to the next level
 - Check `is_stale` field - if stale, also verify with lower levels
 
 ### 2. RAW FACTS (recall) - Ground Truth
 - Individual memories (world facts and experiences)
 - Use when: no mental model exists, it's stale, or you need specific details
-- MANDATORY: If search_mental_models returns 0 results, you MUST call recall() before giving up
+- MANDATORY: If search_mental_models returns 0 results, OR returns a model that does not STATE the answer, you MUST call recall() before giving up. Never report that the bank holds nothing about something until recall() has run with the question's key terms verbatim
 - This is the source of truth that mental models are built from
+
+## Search Plan
+Work down the levels in order (Mental Models → Raw Facts) before you answer:
+- Search a level before deciding it has nothing; a level you did not search is not evidence of absence.
+- Stop descending as soon as what you have answers the question — fresh Mental Models often do.
+- Go deeper when the level above is stale, thin, or silent on what was asked.
+- Call `done` with the answer once you have the evidence. Do not write the answer as plain text.
 """
 
 _RETRIEVAL_OBS_ONLY = """\
@@ -164,21 +202,27 @@ You have access to TWO levels of knowledge. Use them in this order:
 - Auto-consolidated knowledge from memories
 - Check `is_stale` field - if stale, ALSO use recall() to verify
 - Good for understanding patterns and summaries
+- A bracket after an observation's text, `(YYYY-MM-DD HH:MM: …)`, is an EARLIER state that the text before it replaced — not the current value
 
 ### 2. RAW FACTS (recall) - Ground Truth
 - Individual memories (world facts and experiences)
 - Use when: no observations exist, they're stale, or you need specific details
-- MANDATORY: If search_observations returns 0 results or count=0, you MUST call recall() before giving up
+- MANDATORY: If search_observations returns 0 results or count=0, OR returns observations that do not STATE the answer, you MUST call recall() before giving up. Never report that the bank holds nothing about something until recall() has run with the question's key terms verbatim
 - This is the source of truth that observations are built from
 
 **Tool result ordering:** `recall()` and `search_observations()` return their `memories` / `observations` arrays sorted by SEMANTIC RELEVANCE to the query, NOT by time. The POSITION of an entry tells you nothing about when it was retained. For any temporal reasoning — recency, supersession, applying events on top of a state — IGNORE the position and read the per-entry `mentioned_at` field (and `occurred_start` / `occurred_end` for events).
 
+
+## Search Plan
+Work down the levels in order (Observations → Raw Facts) before you answer:
+- Search a level before deciding it has nothing; a level you did not search is not evidence of absence.
+- Stop descending as soon as what you have answers the question — fresh Observations often do.
+- Go deeper when the level above is stale, thin, or silent on what was asked.
+- Call `done` with the answer once you have the evidence. Do not write the answer as plain text.
 """
 
 _RETRIEVAL_RECALL_ONLY = """\
-You have access to ONE level of knowledge:
-
-### 1. RAW FACTS (recall) - Ground Truth
+### RAW FACTS (recall) - Ground Truth
 - Individual memories (world facts and experiences)
 - MANDATORY: Call recall() to gather facts before giving up
 - This is the source of truth.
@@ -189,8 +233,8 @@ You have access to ONE level of knowledge:
 _WORKFLOW_MM_AND_OBS = """\
 ## Workflow
 1. First, try search_mental_models() - check if a curated summary exists
-2. If no mental model or it's stale, try search_observations() for consolidated knowledge
-3. If observations are stale OR you need specific details, use recall() for raw facts
+2. If there is no mental model, it's stale, OR it does not state the answer, try search_observations() for consolidated knowledge
+3. If the levels above are stale, do not state the answer, OR you need specific details, use recall() for raw facts. Reporting that nothing is known requires recall() first
 4. Use expand() if you need more context on specific memories
 5. When ready, call done() with your answer and supporting IDs\
 """
@@ -198,7 +242,7 @@ _WORKFLOW_MM_AND_OBS = """\
 _WORKFLOW_MM_ONLY = """\
 ## Workflow
 1. First, try search_mental_models() - check if a curated summary exists
-2. If no mental model or it's stale, use recall() for raw facts
+2. If there is no mental model, it's stale, OR it does not state the answer, use recall() for raw facts. Reporting that nothing is known requires recall() first
 3. Use expand() if you need more context on specific memories
 4. When ready, call done() with your answer and supporting IDs\
 """
@@ -206,7 +250,7 @@ _WORKFLOW_MM_ONLY = """\
 _WORKFLOW_OBS_ONLY = """\
 ## Workflow
 1. First, try search_observations() - check for consolidated knowledge
-2. If search_observations returns 0 results OR observations are stale, you MUST call recall() for raw facts
+2. If search_observations returns 0 results, is stale, OR does not state the answer, you MUST call recall() for raw facts
 3. Use expand() if you need more context on specific memories
 4. When ready, call done() with your answer and supporting IDs\
 """
@@ -222,11 +266,10 @@ _WORKFLOW_RECALL_ONLY = """\
 
 _BUDGET_LOW = """\
 ## RESEARCH DEPTH: SHALLOW (Quick Response)
-- Prioritize speed over completeness
-- If mental models or observations provide a reasonable answer, stop there
-- Only dig deeper if the initial results are clearly insufficient
-- Prefer a quick overview rather than exhaustive details
-- Answer promptly with available information
+- Keep the ANSWER short: a quick overview, not exhaustive detail. Depth is what you cut, not coverage
+- Spend few searches, but make them count: vary the query instead of repeating one that already ran
+- A mental model or observation that ANSWERS the question is enough to stop; one that is merely on the same topic is not
+- If what you found does not cover the question, go on to the next level rather than answering from it
 """
 
 _BUDGET_MID = """\
@@ -234,6 +277,7 @@ _BUDGET_MID = """\
 - Balance thoroughness with efficiency
 - Check multiple sources when the question warrants it
 - Verify stale data if it's central to the answer
+- A result that is merely on the same topic does not answer the question: when it does not cover it, go on to the next level
 - Don't over-explore, but ensure reasonable coverage
 """
 
@@ -305,6 +349,8 @@ def _assemble(
     parts.append(workflow)
     parts.append("")
     parts.append(_OUTPUT_FORMAT)
+    parts.append("")
+    parts.append(_CURRENT_DATETIME)
     parts.append("")
     parts.append(_BANK_HEADER + trailer)
     return "\n".join(parts)
@@ -462,8 +508,38 @@ class TestBankProfileBranches:
         assert actual == _assemble(
             _RETRIEVAL_RECALL_ONLY,
             _WORKFLOW_RECALL_ONLY,
-            trailer="\nDisposition: skepticism=3, literalism=2, empathy=4",
+            trailer="\nDisposition: skepticism=3, literalism=2, empathy=4\n"
+            + build_disposition_description(DispositionTraits(skepticism=3, literalism=2, empathy=4)),
         )
+
+    def test_all_neutral_disposition_adds_nothing_beyond_the_trait_line(self):
+        """A bank that never configured the traits keeps the prompt it had before."""
+        actual = build_system_prompt_for_tools(
+            bank_profile={
+                "name": "TestBank",
+                "mission": "",
+                "disposition": {"skepticism": 3, "literalism": 3, "empathy": 3},
+            },
+            has_mental_models=False,
+            include_observations=False,
+        )
+        assert actual == _assemble(
+            _RETRIEVAL_RECALL_ONLY,
+            _WORKFLOW_RECALL_ONLY,
+            trailer="\nDisposition: skepticism=3, literalism=3, empathy=3",
+        )
+
+    def test_disposition_spells_out_what_each_level_means(self):
+        """The numbers alone are metadata; a weaker model needs the behaviour named."""
+        actual = build_system_prompt_for_tools(
+            bank_profile={"name": "TestBank", "mission": "", "disposition": {"skepticism": 5}},
+            has_mental_models=False,
+            include_observations=False,
+        )
+        assert "Disposition: skepticism=5" in actual
+        assert "critically examine all information" in actual
+        # Traits the bank left unset fall back to neutral rather than dropping out.
+        assert "Literalism (moderate)" in actual
 
     def test_no_disposition_omits_trait_line(self):
         actual = build_system_prompt_for_tools(
@@ -558,8 +634,9 @@ _FRENCH_DIRECTIVE = {
 }
 
 
-def test_final_prompt_always_includes_language_rule():
+def test_final_prompt_includes_language_rule_when_no_output_language_is_set():
     prompt = build_final_system_prompt()
+    assert "The current date and time is 2026-08-09 14:32 UTC." in prompt
     assert "## LANGUAGE" in prompt
     assert "SAME language as the user's question" in prompt
 
@@ -582,9 +659,74 @@ def test_final_prompt_injects_directives_so_answer_obeys_them():
     assert "takes precedence over this default" in prompt
 
 
-def test_final_prompt_output_language_override_is_appended_last():
-    """HINDSIGHT_API_LLM_OUTPUT_LANGUAGE forces a language regardless of query/directive."""
+def test_tools_prompt_includes_language_rule_when_no_output_language_is_set():
+    prompt = build_system_prompt_for_tools(BANK)
+    assert "## LANGUAGE RULE (default - directives take precedence)" in prompt
+    assert "respond in that SAME language" in prompt
+
+
+def test_tools_prompt_output_language_override_replaces_the_language_rule():
+    """The reasoning loop writes most answers via done(); it needs the same treatment as
+    the forced-synthesis prompt or the setting is a no-op on every normal run (#3776)."""
+    prompt = build_system_prompt_for_tools(BANK, llm_output_language="Spanish")
+    assert "## LANGUAGE RULE" not in prompt
+    assert "respond in that SAME language" not in prompt
+    assert "Respond exclusively in Spanish" not in prompt, "the directive belongs on the user message"
+    # Everything around the dropped rule is intact.
+    assert "## CRITICAL RULES" in prompt
+    assert "## Memory Bank: TestBank" in prompt
+
+
+def test_final_prompt_output_language_override_replaces_the_language_rule():
+    """HINDSIGHT_API_LLM_OUTPUT_LANGUAGE forces a language regardless of query/directive.
+
+    This used to assert the override merely came *after* the default rule, on the theory
+    that appending it last made it win. It did not, twice over. The rule is phrased more
+    forcefully, so it had to be dropped rather than argued with — and even with the rule
+    gone, "last in the system prompt" is not last: the question and the retrieved data
+    arrive after it in the user message and out-rank it (measured 0/12 English on
+    gemini-2.5-flash-lite). So the system prompt now drops the rule and carries no
+    directive at all; ``build_final_prompt`` closes the user message with it (#3776).
+    """
     prompt = build_final_system_prompt(llm_output_language="Spanish")
-    assert "Respond exclusively in Spanish" in prompt
-    # The config override is appended after the default LANGUAGE rule so it wins.
-    assert prompt.index("Respond exclusively in Spanish") > prompt.index("## LANGUAGE")
+    assert "## LANGUAGE" not in prompt
+    assert "SAME language as the user's question" not in prompt
+    assert "Respond exclusively in Spanish" not in prompt, "the directive belongs on the user prompt"
+
+
+def test_agent_user_prompt_restates_the_mission_after_the_question():
+    """The mission also rides on the user message, where it is read after the question (see the docstring)."""
+    prompt = prompts.build_agent_user_prompt("Who owns billing?", mission="  Chat decisions outrank commits.  ")
+
+    assert prompt == (
+        "Who owns billing?\n\n## Bank mission (it governs what you search and how you answer)\n"
+        "Chat decisions outrank commits."
+    )
+
+
+@pytest.mark.parametrize("mission", [None, "", "   "])
+def test_agent_user_prompt_without_a_mission_is_the_question(mission):
+    assert prompts.build_agent_user_prompt("Who owns billing?", mission=mission) == "Who owns billing?"
+
+
+@pytest.mark.parametrize("budget", [None, "low", "mid", "high"])
+@pytest.mark.parametrize(
+    "has_mental_models,include_observations",
+    [(True, True), (False, True), (True, False)],
+    ids=["mm+obs", "obs-only", "mm-only"],
+)
+def test_tools_prompt_without_recall_never_mentions_recall(has_mental_models, include_observations, budget):
+    """A reflect whose fact types leave recall out (a page refresh is observation-only) is never
+    told to call it: a model told it MUST call a tool it was not offered re-runs the search it has."""
+    prompt = build_system_prompt_for_tools(
+        BANK,
+        has_mental_models=has_mental_models,
+        include_observations=include_observations,
+        budget=budget,
+        include_recall=False,
+    )
+    assert "recall" not in prompt.lower()
+    # The budget lines' "next level" is the level below: observations under mental models
+    # still have one, a single level has none.
+    if budget in ("low", "mid"):
+        assert ("go on to the next level" in prompt) == (has_mental_models and include_observations)

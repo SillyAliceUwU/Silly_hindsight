@@ -4,6 +4,7 @@ User-supplied text (missions, custom instructions) may contain literal braces
 (e.g. JSON examples). These must survive ``str.format()`` without crashing.
 """
 
+import dataclasses
 import pytest
 
 from hindsight_api.engine.prompt_utils import escape_for_prompt
@@ -104,18 +105,21 @@ class TestReflectBraceSafety:
 
 class TestRetainBraceSafety:
     def _make_config(self, **overrides):
-        """Minimal config-like object for _build_extraction_prompt_and_schema."""
-        from types import SimpleNamespace
+        """A real config for _build_extraction_prompt_and_schema.
+
+        Not a stub: the retain path reads its config fields directly, so a partial
+        namespace raises AttributeError on the first field it does not define.
+        """
+        from hindsight_api.config import _get_raw_config
 
         defaults = {
             "retain_extraction_mode": "concise",
             "retain_extract_causal_links": False,
             "retain_mission": None,
             "retain_custom_instructions": None,
-            "retain_taxonomy": None,
         }
         defaults.update(overrides)
-        return SimpleNamespace(**defaults)
+        return dataclasses.replace(_get_raw_config(), **defaults)
 
     def test_retain_mission_with_json(self):
         from hindsight_api.engine.retain.fact_extraction import (
@@ -124,7 +128,7 @@ class TestRetainBraceSafety:
         )
 
         config = self._make_config(retain_mission='{"focus": "compliance"}')
-        prompt, _ = _build_extraction_prompt_and_schema(config)
+        prompt = _build_extraction_prompt_and_schema(config).system_prompt
         # The mission no longer lives in the (cached, bank-agnostic) system prompt;
         # it rides in the per-request user-message preamble, verbatim and unescaped
         # (the preamble is not passed through str.format(), so braces are safe).
@@ -140,7 +144,7 @@ class TestRetainBraceSafety:
             retain_extraction_mode="custom",
             retain_custom_instructions="Output as {key: value} pairs",
         )
-        prompt, _ = _build_extraction_prompt_and_schema(config)
+        prompt = _build_extraction_prompt_and_schema(config).system_prompt
         assert "{key: value}" in prompt
 
     def test_both_mission_and_custom_with_braces(self):
@@ -154,7 +158,7 @@ class TestRetainBraceSafety:
             retain_mission='{"scope": "all"}',
             retain_custom_instructions="Format: {k: v}",
         )
-        prompt, _ = _build_extraction_prompt_and_schema(config)
+        prompt = _build_extraction_prompt_and_schema(config).system_prompt
         # Mission → user-message preamble; custom instructions stay in the system prompt.
         assert '{"scope": "all"}' in _retain_mission_preamble(config)
         assert "{k: v}" in prompt

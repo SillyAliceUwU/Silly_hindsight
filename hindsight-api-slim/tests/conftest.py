@@ -3,6 +3,8 @@ Pytest configuration and shared fixtures.
 """
 
 import asyncio
+import importlib.util
+import inspect
 import os
 from pathlib import Path
 
@@ -23,6 +25,7 @@ from dotenv import load_dotenv
 # (single-threaded, before any concurrency) makes that registration happen once
 # per worker process. Guarded so slim/no-torch environments still collect.
 try:
+    import sentence_transformers  # noqa: F401
     import torch  # noqa: F401  # eager one-time init; see comment above
 
     # Same class of problem, different torch module. transformers' lazy loader
@@ -50,13 +53,12 @@ try:
     # Importing the whole chain here (single-threaded, at collection time) puts
     # every submodule in sys.modules so later imports are cache hits.
     import transformers  # noqa: F401  # seeds safetensors/tokenizers once
-    import sentence_transformers  # noqa: F401
 except ImportError:
     pass
 
 from hindsight_api import LLMConfig, LocalSTEmbeddings, MemoryEngine, RequestContext
 from hindsight_api.engine.cross_encoder import LocalSTCrossEncoder
-from hindsight_api.engine.query_analyzer import DateparserQueryAnalyzer
+from hindsight_api.engine.query_analyzer import DateparserQueryAnalyzer, Text2DateQueryAnalyzer
 from hindsight_api.engine.task_backend import SyncTaskBackend
 from hindsight_api.pg0 import EmbeddedPostgres
 from hindsight_api.tracing import unregister_span_recorder
@@ -67,18 +69,75 @@ async def _teardown_memory_engine(mem: MemoryEngine) -> None:
 
     LLM-trace recorders live in a process-global registry; ``MemoryEngine.close()`` is
     the only thing that removes the engine's recorder from it. If close() is skipped
-    (pool already closing) or raises before that step, the recorder leaks and a later
-    test's LLM calls get recorded into the shared DB — the flaky
-    test_llm_trace::test_disabled_writes_no_rows (#2229). Unregister unconditionally;
-    it's a no-op when close() already did it.
+    (pool already closing) or raises before that step, the recorder leaks and keeps
+    receiving every later test's LLM calls, writing rows for their banks through a
+    pool nobody owns. That used to flake a trace test that proved tracing-off by
+    counting rows in the shared table; that test now asserts on its own recorder
+    instead (#2229), but a recorder outliving its engine is still wrong. Unregister
+    unconditionally; it's a no-op when close() already did it.
     """
     try:
-        if mem._pool and not mem._pool._closing:
+        # getattr: only asyncpg's pool has `_closing`. On Oracle the attribute read raised,
+        # the except below swallowed it, and every test leaked its pool's sessions until
+        # the Oracle listener refused new connections (ORA-12516, #5786).
+        if mem._pool and not getattr(mem._pool, "_closing", False):
             await mem.close()
     except Exception:
         pass
     finally:
         unregister_span_recorder(mem._llm_recorder)
+
+
+@pytest_asyncio.fixture
+async def _close_aiohttp_sessions():
+    """Close the aiohttp sessions a test's clients opened, on the test's own loop.
+
+    Providers open a session per loop lazily and have no close hook, so without this
+    each async test's loop ends with open sessions and aiohttp logs "Unclosed client
+    session" for every one of them.
+    """
+    from hindsight_api.engine.aiohttp_session import close_loop_sessions
+
+    yield
+    await close_loop_sessions()
+
+
+def pytest_collection_modifyitems(config, items):
+    # Only async tests: an async autouse fixture would give every sync test a loop too.
+    for item in items:
+        if inspect.iscoroutinefunction(getattr(item, "obj", None)):
+            item.fixturenames.append("_close_aiohttp_sessions")
+
+
+@pytest.fixture
+def default_json_mode(monkeypatch):
+    """Drop a job-level ``HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE`` override.
+
+    CI turns json_object mode off for Gemma; tests asserting the default request shape
+    must not see that. ``_reset_config_cache`` makes the removal reach the config.
+    """
+    monkeypatch.delenv("HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _reset_config_cache():
+    """Let a test's ``monkeypatch.setenv`` actually reach the code under test.
+
+    ``HindsightConfig`` is built once and cached for the process, and every
+    ``HINDSIGHT_API_*`` value is now read off it rather than from ``os.environ`` at
+    the point of use. Without this, a test that sets an environment variable and
+    then calls the code would be read against whatever config the *first* test in
+    this xdist worker happened to build — the value would silently not apply, and
+    which tests noticed would depend on file ordering.
+
+    Clearing on the way out as well keeps a config built from one test's patched
+    environment from outliving it.
+    """
+    from hindsight_api.config import clear_config_cache
+
+    clear_config_cache()
+    yield
+    clear_config_cache()
 
 
 @pytest.fixture(autouse=True)
@@ -87,21 +146,48 @@ def _cleanup_leaked_span_recorders():
 
     ``MemoryEngine.__init__`` registers its recorder in the shared registry, and
     only ``close()`` removes it. Tests that construct an engine directly (without
-    ``_teardown_memory_engine``/``close()``) leak an *enabled* recorder; a later
-    test's LLM calls then get recorded into the shared DB, flaking
-    ``test_llm_trace::test_disabled_writes_no_rows`` (it observes rows for its
-    bank even though its own recorder is disabled). ``_teardown_memory_engine``
-    guards the fixtures; this guards everything else by dropping any recorder a
-    test added to the registry.
+    ``_teardown_memory_engine``/``close()``) leak an *enabled* recorder, which then
+    records every later test's LLM calls into the shared ``llm_requests`` table under
+    their bank ids (#2229). ``_teardown_memory_engine`` guards the fixtures; this
+    guards everything else by dropping any recorder a test added to the registry.
     """
     from hindsight_api.tracing import get_span_recorder
 
     recorders = get_span_recorder()._recorders
-    before = {id(r) for r in recorders}
+    # Strong references compared by identity, not a set of id()s. An id is only
+    # unique while its object is alive: a recorder registered and dropped during
+    # the test could be collected, and CPython would hand the same address to the
+    # *next* recorder — which then matched `before` and was left in the registry.
+    # That is how #2229 kept flaking after the first fix, as a leaked enabled
+    # recorder writing rows for a later test's bank. Holding the objects also
+    # keeps them alive, so no address can be recycled underneath the comparison.
+    before = list(recorders)
     yield
     for recorder in list(recorders):
-        if id(recorder) not in before:
+        if not any(recorder is known for known in before):
             recorders.remove(recorder)
+
+
+@pytest.fixture(autouse=True)
+def _restore_global_metrics_collector():
+    """Fail-safe for the process-global metrics collector (#3780).
+
+    ``create_metrics_collector()`` swaps the module-global collector in
+    ``hindsight_api.metrics`` for a real ``MetricsCollector``. The API lifespan
+    now restores it on shutdown, but a test that starts the app and never runs
+    shutdown (or calls ``create_metrics_collector()`` itself) still leaves the
+    real collector installed for every test that follows in the same xdist
+    worker. ``NoOpMetricsCollector`` ignores its arguments while the real one
+    compares them, so provider tests that pass a bare ``MagicMock`` usage object
+    then blow up with "'>' not supported between instances of 'MagicMock' and
+    'int'" — in whichever files the worker happened to be given, which is why
+    the failure count moved every time someone added a test.
+    """
+    from hindsight_api import metrics as metrics_module
+
+    before = metrics_module.get_metrics_collector()
+    yield
+    metrics_module.reset_metrics_collector(before)
 
 
 # Default pg0 instance configuration for tests
@@ -116,9 +202,26 @@ DEFAULT_PG0_PORT = int(os.environ.get("HINDSIGHT_TEST_PG_PORT", "5556"))
 # no job enabled, so the loop never starts. Tests that exercise it call
 # MaintenanceLoop methods (_run_reconcile / _run_scheduled_mm_refresh /
 # _purge_expired) directly.
+#
+# Every job added to the loop must be switched off here too: one job left on is
+# enough to start the loop for the whole suite, which reintroduces exactly the
+# races the others are disabled to avoid.
 os.environ.setdefault("HINDSIGHT_API_CONSOLIDATION_RECONCILE_INTERVAL_SECONDS", "0")
 os.environ.setdefault("HINDSIGHT_API_MENTAL_MODEL_REFRESH_TICK_SECONDS", "0")
 os.environ.setdefault("HINDSIGHT_API_LLM_TRACE_RETENTION_DAYS", "-1")
+# The attachment sweep only deletes day-old rows, so it could not race a test's own
+# fresh attachments — but left on it alone would start the loop for the suite.
+os.environ.setdefault("HINDSIGHT_API_ATTACHMENT_SWEEP_INTERVAL_SECONDS", "0")
+
+# Same reason, for the worker poller the API lifespan starts by default. Any test
+# that runs ``app.router.lifespan_context`` (the MCP routing tests, for one) would
+# otherwise start a real poller that claims *every* pending operation in the shared
+# public schema and runs it — including rows other tests deliberately leave queued
+# behind a stalled task backend. One such claim turned a queued mental-model refresh
+# into 'completed' mid-test, so the next submit no longer had a pending row to fold
+# into and queued a second one (#6395). Tests that exercise claiming build their own
+# WorkerPoller against a private schema (see test_worker.py).
+os.environ.setdefault("HINDSIGHT_API_WORKER_ENABLED", "false")
 
 
 # Load environment variables from .env at the start of test session
@@ -131,6 +234,12 @@ def pytest_configure(config):
         # session, matching the precedence hindsight_api used to apply at import
         # time (removed in #2961 so library imports are side-effect-free).
         load_dotenv(env_file, override=True)
+        # Importing this conftest already built the config, before .env was read.
+        # Session fixtures (``llm_config``) set up before the per-test cache reset,
+        # so without this they saw the pre-.env defaults.
+        from hindsight_api.config import clear_config_cache
+
+        clear_config_cache()
     else:
         print(f"Warning: {env_file} not found, tests may fail without proper configuration")
 
@@ -202,10 +311,24 @@ def pg0_db_url(db_url, tmp_path_factory, worker_id):
             # Bump max_connections so 8 xdist workers * pool_max_size=15 fits well
             # under the cap (postgres default is 100, which is easy to exhaust now
             # that consolidation_llm_parallelism=4 increases peak conns per op).
+            # `log_lock_waits` is what makes a red CI run readable. Eight workers share
+            # this one server, so a single statement holding AccessExclusiveLock (a
+            # TRUNCATE, a non-concurrent index drop) stalls every other worker until
+            # pytest-timeout kills them all at once — seven unrelated tests failing with
+            # `Timeout (>300.0s)` in the same second, which looks like seven bugs and is
+            # one lock. With this on, the server names the blocker and the blocked
+            # statement, and `deadlock detected`'s "See server log for query details"
+            # finally has a log to see (CI uploads it on failure; see test.yml).
             pg0 = EmbeddedPostgres(
                 name=pg0_instance_name,
                 port=pg0_instance_port,
-                config={"max_connections": "300"},
+                config={
+                    "max_connections": "300",
+                    "log_lock_waits": "on",
+                    # Report a wait well before pytest-timeout's 300s, so the log shows
+                    # the stall building rather than only the corpses.
+                    "deadlock_timeout": "1s",
+                },
             )
 
             # Run ensure_running in a new event loop
@@ -238,6 +361,30 @@ def pg0_db_url(db_url, tmp_path_factory, worker_id):
     return url
 
 
+@pytest.fixture(scope="module")
+def fresh_db_url(pg0_db_url):
+    """An empty database of the module's own, on the shared test server.
+
+    For tests that walk migration history (upgrade, downgrade, seed in between):
+    they need a schema nobody else touches, but not a server of their own.
+    Starting a server per module raced xdist workers onto the same port (#5956).
+    """
+    import uuid
+
+    from sqlalchemy import create_engine, make_url, text
+
+    name = f"hs_test_{uuid.uuid4().hex[:12]}"
+    admin = create_engine(pg0_db_url, isolation_level="AUTOCOMMIT")
+    try:
+        with admin.connect() as conn:
+            conn.execute(text(f'CREATE DATABASE "{name}"'))
+        yield make_url(pg0_db_url).set(database=name).render_as_string(hide_password=False)
+        with admin.connect() as conn:
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+    finally:
+        admin.dispose()
+
+
 def _cleanup_stale_test_data(db_url: str) -> None:
     """Drop all per-bank vector indexes and test data from previous sessions.
 
@@ -245,18 +392,34 @@ def _cleanup_stale_test_data(db_url: str) -> None:
     (3 per bank × thousands of test banks = tens of thousands of indexes).
     This eventually causes 'out of shared memory' errors because PostgreSQL
     tracks all indexes in shared lock tables.
+
+    Every statement here is best-effort — it only removes residue from EARLIER
+    runs, so skipping any of it costs nothing this run. What it must never do is
+    wait: ``DROP INDEX`` and ``TRUNCATE`` take AccessExclusiveLock on tables the
+    other seven xdist workers are using, and a lock request that queues puts every
+    later reader behind it, up to pytest-timeout's 300s. ``lock_timeout`` makes
+    such a request fail in 2s instead, and the per-statement ``except``es below turn
+    that into a skip. Without it one unlucky overlap fails a dozen unrelated tests
+    at once.
     """
     import asyncpg
 
     async def _do_cleanup():
         conn = await asyncpg.connect(db_url)
         try:
+            await conn.execute("SET lock_timeout = '2s'")
             idx_rows = await conn.fetch(
                 "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'idx_mu_emb_%'"
             )
-            if idx_rows:
-                for row in idx_rows:
+            for row in idx_rows:
+                try:
                     await conn.execute(f'DROP INDEX IF EXISTS public."{row["indexname"]}"')
+                except Exception:
+                    # Same bargain as the truncates below: a drop that cannot get the
+                    # lock within `lock_timeout` is residue left for the next run, not a
+                    # reason to fail this one. Unguarded it would raise out of a
+                    # session-scoped fixture and error every test on this worker.
+                    pass
 
             # Truncate test data in dependency order
             for table in [
@@ -359,8 +522,16 @@ def oracle_db_url(_oracle_admin_dsn):
                 f'CREATE USER {test_user} IDENTIFIED BY "{test_pass}" DEFAULT TABLESPACE USERS QUOTA UNLIMITED ON USERS'
             )
         except oracledb.DatabaseError as e:
-            if hasattr(e.args[0], "code") and e.args[0].code == 1920:
+            code = getattr(e.args[0], "code", None)
+            if code == 1920:
                 # ORA-01920: user name conflicts with another user or role name
+                pass
+            elif code == 1031:
+                # ORA-01031: we are not an admin. CI provisions the user with a
+                # privileged account before pytest runs and then points
+                # ORACLE_TEST_DSN at that same unprivileged user, so this bootstrap
+                # cannot (and need not) create it. Assume it exists — if it does
+                # not, run_migrations below fails with a plain login error.
                 pass
             else:
                 raise
@@ -400,7 +571,7 @@ def oracle_db_url(_oracle_admin_dsn):
 
 
 @pytest_asyncio.fixture(scope="function")
-async def oracle_memory(oracle_db_url, embeddings, cross_encoder, query_analyzer):
+async def oracle_memory(oracle_db_url, embeddings, cross_encoder, engine_query_analyzer):
     """
     Provide a MemoryEngine backed by Oracle 23ai for each test.
 
@@ -426,7 +597,7 @@ async def oracle_memory(oracle_db_url, embeddings, cross_encoder, query_analyzer
             memory_llm_base_url=os.getenv("HINDSIGHT_API_LLM_BASE_URL") or None,
             embeddings=embeddings,
             cross_encoder=cross_encoder,
-            query_analyzer=query_analyzer,
+            query_analyzer=engine_query_analyzer,
             pool_min_size=1,
             pool_max_size=15,
             run_migrations=False,  # Already ran above
@@ -459,6 +630,24 @@ def llm_config():
     return LLMConfig.from_env()
 
 
+def _skip_without_local_ml(what: str) -> None:
+    """Skip rather than error when the local ML stack is not installed.
+
+    The ``local-ml`` extra (sentence-transformers, transformers, torch) is optional: a
+    deployment using TEI/OpenAI/Cohere for embeddings and reranking never installs it.
+
+    Without this, every DB-backed test collapses into an ImportError from deep inside
+    fixture setup ("sentence-transformers is required for LocalSTEmbeddings"), which
+    reads as 1495 broken tests rather than one absent optional dependency.
+    """
+    if importlib.util.find_spec("sentence_transformers") is None:
+        pytest.skip(
+            f"local ML stack not installed; {what} fixture needs the 'local-ml' extra "
+            "(pip install 'hindsight-api-slim[local-ml]')",
+            allow_module_level=False,
+        )
+
+
 @pytest.fixture(scope="session")
 def embeddings(tmp_path_factory, worker_id):
     """
@@ -477,6 +666,7 @@ def embeddings(tmp_path_factory, worker_id):
 
     lock_file = root_tmp_dir / "embeddings_init.lock"
 
+    _skip_without_local_ml("embeddings")
     emb = LocalSTEmbeddings()
 
     # Serialize model initialization across workers
@@ -508,6 +698,7 @@ def cross_encoder(tmp_path_factory, worker_id):
 
     lock_file = root_tmp_dir / "cross_encoder_init.lock"
 
+    _skip_without_local_ml("cross_encoder")
     ce = LocalSTCrossEncoder()
 
     # Serialize model initialization across workers
@@ -523,11 +714,20 @@ def cross_encoder(tmp_path_factory, worker_id):
 
 @pytest.fixture(scope="session")
 def query_analyzer():
+    """The dateparser analyzer, for the tests that pin its behaviour (test_query_analyzer.py)."""
     return DateparserQueryAnalyzer()
 
 
+@pytest.fixture(scope="session")
+def engine_query_analyzer():
+    """What engines use by default (HINDSIGHT_API_QUERY_ANALYZER=text2date)."""
+    analyzer = Text2DateQueryAnalyzer()
+    analyzer.load()
+    return analyzer
+
+
 @pytest_asyncio.fixture(scope="function")
-async def memory(pg0_db_url, embeddings, cross_encoder, query_analyzer):
+async def memory(pg0_db_url, embeddings, cross_encoder, engine_query_analyzer):
     """
     Provide a MemoryEngine instance using a mock LLM for deterministic tests.
 
@@ -544,7 +744,7 @@ async def memory(pg0_db_url, embeddings, cross_encoder, query_analyzer):
         memory_llm_model="mock",
         embeddings=embeddings,
         cross_encoder=cross_encoder,
-        query_analyzer=query_analyzer,
+        query_analyzer=engine_query_analyzer,
         pool_min_size=1,
         pool_max_size=15,
         run_migrations=False,
@@ -556,7 +756,7 @@ async def memory(pg0_db_url, embeddings, cross_encoder, query_analyzer):
 
 
 @pytest_asyncio.fixture(scope="function")
-async def memory_real_llm(pg0_db_url, embeddings, cross_encoder, query_analyzer):
+async def memory_real_llm(pg0_db_url, embeddings, cross_encoder, engine_query_analyzer):
     """
     Provide a MemoryEngine instance using a real LLM provider.
 
@@ -573,7 +773,7 @@ async def memory_real_llm(pg0_db_url, embeddings, cross_encoder, query_analyzer)
         memory_llm_base_url=os.getenv("HINDSIGHT_API_LLM_BASE_URL") or None,
         embeddings=embeddings,
         cross_encoder=cross_encoder,
-        query_analyzer=query_analyzer,
+        query_analyzer=engine_query_analyzer,
         pool_min_size=1,
         pool_max_size=15,
         run_migrations=False,
@@ -585,7 +785,7 @@ async def memory_real_llm(pg0_db_url, embeddings, cross_encoder, query_analyzer)
 
 
 @pytest_asyncio.fixture(scope="function")
-async def memory_no_llm_verify(pg0_db_url, embeddings, cross_encoder, query_analyzer):
+async def memory_no_llm_verify(pg0_db_url, embeddings, cross_encoder, engine_query_analyzer):
     """
     Provide a MemoryEngine instance that skips LLM connection verification.
 
@@ -599,7 +799,7 @@ async def memory_no_llm_verify(pg0_db_url, embeddings, cross_encoder, query_anal
         memory_llm_model="mock",
         embeddings=embeddings,
         cross_encoder=cross_encoder,
-        query_analyzer=query_analyzer,
+        query_analyzer=engine_query_analyzer,
         pool_min_size=1,
         pool_max_size=15,
         run_migrations=False,
@@ -627,6 +827,27 @@ async def api_client(memory):
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
+
+
+def stub_refresh_has_sources(monkeypatch, memory) -> None:
+    """Tell a mental-model refresh that its bank holds something to read.
+
+    A refresh whose scope is empty skips the reflect loop outright (#3875): running
+    the agent over nothing is its worst case, not a cheap one. Tests that stub
+    ``reflect_async`` almost always do so on a bank with no memories, where that
+    short-circuit would pre-empt the stub instead of the test exercising it — so any
+    test that fakes retrieval has to say the bank is not empty. Tests that are about
+    the short-circuit itself let the real check run (``TestRefreshSkipsEmptyScope``).
+
+    Answered on the sibling-documents leg, which is the one that runs when no memory
+    is in scope: that is the state these tests are in, and it needs no fake timestamps
+    to line up against a delta window.
+    """
+
+    async def _has_document(*args, **kwargs) -> bool:
+        return True
+
+    monkeypatch.setattr(memory, "_siblings_are_a_source", _has_document)
 
 
 def enable_audit_default(memory, enabled: bool) -> None:

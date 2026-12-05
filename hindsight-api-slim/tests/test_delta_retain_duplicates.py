@@ -25,6 +25,9 @@ def _ts():
 
 
 @pytest.mark.asyncio
+# Asserts chunk indexes by selecting from the Postgres `chunks` table, which a store-owned bank
+# leaves empty — its chunks live in the store.
+@pytest.mark.memory_backend_incompatible
 async def test_repeated_upsert_chunks_not_scrambled(memory, request_context):
     """
     Verify that chunks are stored with correct indices matching the
@@ -114,13 +117,11 @@ async def test_delta_detects_unchanged_after_first_retain(memory, request_contex
         )
         assert len(v1_units) > 0
 
-        pool = await memory._get_pool()
-        async with pool.acquire() as conn:
-            v1_count = await conn.fetchval(
-                "SELECT count(*) FROM memory_units WHERE bank_id = $1 AND document_id = $2",
-                bank_id,
-                document_id,
-            )
+        async def _unit_count() -> int:
+            listing = await memory.list_memory_units(bank_id, document_id=document_id, request_context=request_context)
+            return listing["total"]
+
+        v1_count = await _unit_count()
 
         # Second retain — same content, should be detected as unchanged by delta
         v2_units = await memory.retain_async(
@@ -135,12 +136,7 @@ async def test_delta_detects_unchanged_after_first_retain(memory, request_contex
         assert v2_units == [], f"Delta with unchanged content should return empty, got {len(v2_units)} units"
 
         # Memory unit count should not change
-        async with pool.acquire() as conn:
-            v2_count = await conn.fetchval(
-                "SELECT count(*) FROM memory_units WHERE bank_id = $1 AND document_id = $2",
-                bank_id,
-                document_id,
-            )
+        v2_count = await _unit_count()
         assert v2_count == v1_count, f"Memory unit count changed on same-content upsert: {v1_count} -> {v2_count}"
 
         # Third retain — verify stability
@@ -153,12 +149,7 @@ async def test_delta_detects_unchanged_after_first_retain(memory, request_contex
         )
         assert v3_units == [], "Third retain should also detect unchanged"
 
-        async with pool.acquire() as conn:
-            v3_count = await conn.fetchval(
-                "SELECT count(*) FROM memory_units WHERE bank_id = $1 AND document_id = $2",
-                bank_id,
-                document_id,
-            )
+        v3_count = await _unit_count()
         assert v3_count == v1_count, f"Memory unit count changed on third upsert: {v1_count} -> {v3_count}"
 
     finally:
@@ -166,6 +157,10 @@ async def test_delta_detects_unchanged_after_first_retain(memory, request_contex
 
 
 @pytest.mark.asyncio
+# Forces the race by writing `documents.updated_at` directly, as the test itself notes; that row
+# is not what a store-owned bank consults. The race is fenced there by the store's own
+# compare-and-set on the document watermark, covered by test_concurrent_appends_keep_every_turn.
+@pytest.mark.memory_backend_incompatible
 async def test_stale_request_skipped_when_newer_retain_completed(memory, request_context):
     """
     When two retains race on the same document, the one that started earlier
@@ -189,18 +184,19 @@ async def test_stale_request_skipped_when_newer_retain_completed(memory, request
             request_context=request_context,
         )
 
-        pool = await memory._get_pool()
-        async with pool.acquire() as conn:
-            after_newer_count = await conn.fetchval(
-                "SELECT count(*) FROM memory_units WHERE bank_id = $1 AND document_id = $2",
-                bank_id,
-                document_id,
-            )
+        async def _unit_count() -> int:
+            listing = await memory.list_memory_units(bank_id, document_id=document_id, request_context=request_context)
+            return listing["total"]
+
+        after_newer_count = await _unit_count()
         assert after_newer_count > 0, "Should have facts from newer content"
 
         # Simulate the race condition by pushing the document's updated_at into
         # the future. This makes any new retain appear "stale" (its start_time
-        # is before updated_at), as if another request already completed.
+        # is before updated_at), as if another request already completed. This
+        # forces internal store state (a document's updated_at) that the public
+        # API has no way to set, so it stays a direct write on purpose.
+        pool = await memory._get_pool()
         async with pool.acquire() as conn:
             await conn.execute(
                 "UPDATE documents SET updated_at = NOW() + INTERVAL '10 seconds' WHERE id = $1 AND bank_id = $2",
@@ -223,12 +219,7 @@ async def test_stale_request_skipped_when_newer_retain_completed(memory, request
         assert result == [], f"Stale request should return empty, got {result}"
 
         # Memory units should be unchanged (newer content preserved)
-        async with pool.acquire() as conn:
-            final_count = await conn.fetchval(
-                "SELECT count(*) FROM memory_units WHERE bank_id = $1 AND document_id = $2",
-                bank_id,
-                document_id,
-            )
+        final_count = await _unit_count()
         assert final_count == after_newer_count, (
             f"Stale request should not change memory units: {after_newer_count} -> {final_count}"
         )
@@ -271,6 +262,7 @@ async def memory_no_llm(pg0_db_url, embeddings, cross_encoder, query_analyzer):
 
 @pytest.mark.asyncio
 @pytest.mark.flaky(reruns=2, reruns_delay=2)
+@pytest.mark.memory_backend_incompatible
 async def test_concurrent_upserts_no_duplicates(memory_no_llm, request_context):
     """
     Stress test: N concurrent retains of the same document with different content.
@@ -350,12 +342,10 @@ async def test_concurrent_upserts_no_duplicates(memory_no_llm, request_context):
         logger.info(f"Winning version: {winning_version} (out of {num_concurrent} concurrent retains)")
 
         # 2. All memory units should belong to the winning version
-        async with pool.acquire() as conn:
-            units = await conn.fetch(
-                "SELECT text, chunk_id, id::text as unit_id FROM memory_units WHERE bank_id = $1 AND document_id = $2",
-                bank_id,
-                document_id,
-            )
+        listing = await memory_no_llm.list_memory_units(
+            bank_id, document_id=document_id, limit=1000, request_context=request_context
+        )
+        units = listing["items"]
         unit_texts = [r["text"] for r in units]
         assert len(unit_texts) > 0, "Should have at least 1 memory unit"
 
@@ -364,9 +354,7 @@ async def test_concurrent_upserts_no_duplicates(memory_no_llm, request_context):
         # We check for "Person_N" rather than "VERSION_N" because the text
         # splitter may cut mid-text, so later chunks might not start with the prefix.
         winning_person = f"Person_{winning_version}"
-        wrong_version_units = [
-            (r["text"], r["chunk_id"], r["unit_id"]) for r in units if winning_person not in r["text"]
-        ]
+        wrong_version_units = [(r["text"], r["chunk_id"], r["id"]) for r in units if winning_person not in r["text"]]
         assert not wrong_version_units, (
             f"Found {len(wrong_version_units)} memory units NOT from winning version "
             f"{winning_version} (expected '{winning_person}' in every unit). "
@@ -392,6 +380,48 @@ async def test_concurrent_upserts_no_duplicates(memory_no_llm, request_context):
             f"Concurrent test passed: version {winning_version} won with {len(unit_texts)} memory units, no duplicates"
         )
 
+    finally:
+        await memory_no_llm.delete_bank(bank_id, request_context=request_context)
+
+
+@pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
+async def test_concurrent_retains_of_the_same_content_store_each_fact_once(memory_no_llm, request_context):
+    """
+    The same document retained twice at once with the same content: a client retrying a
+    slow retain, or a task run again while its first run is still writing. The content
+    hash cannot tell the two apart, so on a document spanning several batches both
+    write every batch after the first, and its facts are stored twice. Fails on main.
+    """
+    from collections import Counter
+
+    from hindsight_api.engine.retain.fact_extraction import chunk_text
+
+    bank_id = f"test_concurrent_same_{_ts()}"
+    document_id = "same-content-doc"
+    # Two chunks per batch, so the document below is written in several batches.
+    memory_no_llm._config_resolver._global_config.retain_chunk_batch_size = 2
+    content = "\n\n".join(f"Section {i}: " + f"Person_{i} works at Company_{i}. " * 120 for i in range(12))
+    expected_chunks = chunk_text(content, max_chars=3000)
+    assert len(expected_chunks) > 4
+
+    try:
+        await asyncio.gather(
+            *[
+                memory_no_llm.retain_async(
+                    bank_id=bank_id, content=content, document_id=document_id, request_context=request_context
+                )
+                for _ in range(2)
+            ]
+        )
+
+        listing = await memory_no_llm.list_memory_units(
+            bank_id, document_id=document_id, limit=1000, request_context=request_context
+        )
+        unit_texts = [r["text"] for r in listing["items"]]
+        duplicates = {text[:80]: count for text, count in Counter(unit_texts).items() if count > 1}
+        assert not duplicates, f"Found duplicate memory units: {duplicates}"
+        assert len(unit_texts) == len(expected_chunks)
     finally:
         await memory_no_llm.delete_bank(bank_id, request_context=request_context)
 
@@ -463,5 +493,164 @@ async def test_append_mode_preserves_document_metadata_projection(memory_no_llm,
         assert listed_doc["document_metadata"] == doc["document_metadata"]
         assert listed_doc["retain_params"]["metadata"] == doc["document_metadata"]
 
+    finally:
+        await memory_no_llm.delete_bank(bank_id, request_context=request_context)
+
+
+@pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
+@pytest.mark.parametrize("seed", range(12))
+async def test_concurrent_same_content_retains_out_of_order_store_each_chunk_once(
+    memory_no_llm, request_context, monkeypatch, seed
+):
+    """Chunks finish extracting in a random order, so the two runs batch different chunks.
+
+    Whichever run reaches a chunk first stores it; the document ends complete with one fact per
+    chunk, never with gaps (the failure an abort-on-overlap fix produced).
+    """
+    import random
+    from collections import Counter
+
+    from hindsight_api.engine.retain import orchestrator
+    from hindsight_api.engine.retain.fact_extraction import chunk_text
+
+    rng = random.Random(seed)
+    real = orchestrator._extract_and_embed
+
+    async def jittered(*args, **kwargs):
+        await asyncio.sleep(rng.random() * 0.05)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "_extract_and_embed", jittered)
+
+    bank_id = f"test_concurrent_same_ooo_{_ts()}_{seed}"
+    document_id = "same-content-doc"
+    monkeypatch.setattr(memory_no_llm._config_resolver._global_config, "retain_chunk_batch_size", 2)
+    content = "\n\n".join(f"Section {i}: " + f"Person_{i} works at Company_{i}. " * 120 for i in range(12))
+    expected_chunks = chunk_text(content, max_chars=3000)
+
+    try:
+        await asyncio.gather(
+            *[
+                memory_no_llm.retain_async(
+                    bank_id=bank_id, content=content, document_id=document_id, request_context=request_context
+                )
+                for _ in range(2)
+            ]
+        )
+        listing = await memory_no_llm.list_memory_units(
+            bank_id, document_id=document_id, limit=1000, request_context=request_context
+        )
+        unit_texts = [r["text"] for r in listing["items"]]
+        assert not {t[:80]: n for t, n in Counter(unit_texts).items() if n > 1}
+        assert len(unit_texts) == len(expected_chunks)
+    finally:
+        await memory_no_llm.delete_bank(bank_id, request_context=request_context)
+
+
+@pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
+@pytest.mark.parametrize(
+    ("path", "batch_tokens"),
+    [("delta", 10_000_000), ("recovery", 4000)],
+)
+async def test_same_content_retain_overtaken_between_load_and_write_stores_each_chunk_once(
+    memory_no_llm, request_context, monkeypatch, path: str, batch_tokens: int
+):
+    """B reads the half-written document, then A writes the rest before B does.
+
+    A commits its first batch and pauses. B starts, reads the document (B's delta load, or the
+    recovery probe of a sliced retain) and pauses in extraction. A then finishes, and only then
+    does B write: every chunk B planned is already stored, with the same text and hash, so the
+    hash check passes and only the chunk guard stops B writing their facts again.
+    """
+    import contextvars
+    import sys
+    from collections import Counter
+
+    from hindsight_api.engine.retain import orchestrator
+    from hindsight_api.engine.retain.fact_extraction import chunk_text
+
+    who: contextvars.ContextVar[str] = contextvars.ContextVar("who")
+    a_calls = 0
+    a_gate, b_reached, b_gate = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    real_extract = orchestrator._extract_and_embed
+
+    async def paused_extract(*args, **kwargs):
+        nonlocal a_calls
+        if who.get() == "A":
+            a_calls += 1
+            if a_calls > 2:  # the first batch (two chunks) goes through; the rest waits
+                await a_gate.wait()
+        else:
+            b_reached.set()
+            await b_gate.wait()
+        return await real_extract(*args, **kwargs)
+
+    # Which write dropped B's chunks: the delta write or a streaming batch.
+    b_guard_writers: list[str] = []
+    real_drop = orchestrator._drop_committed_chunks
+
+    def recorded_drop(*args, **kwargs):
+        if who.get() == "B":
+            b_guard_writers.append(sys._getframe(1).f_code.co_name)
+        return real_drop(*args, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "_extract_and_embed", paused_extract)
+    monkeypatch.setattr(orchestrator, "_drop_committed_chunks", recorded_drop)
+    cfg = memory_no_llm._config_resolver._global_config
+    monkeypatch.setattr(cfg, "retain_chunk_batch_size", 2)
+    # One batch for the whole document takes the delta path; a small budget splits it into slices,
+    # which resume through the streaming recovery probe instead. The slices hold several chunks, so
+    # B's first slice still has chunks to write when it pauses: a first slice already fully stored
+    # would only touch the document row, and A would then stop as overtaken by a newer retain.
+    monkeypatch.setattr(cfg, "retain_batch_tokens", batch_tokens)
+
+    bank_id = f"test_same_overtaken_{_ts()}_{path}"
+    document_id = "same-content-doc"
+    content = "\n\n".join(f"Section {i}: " + f"Person_{i} works at Company_{i}. " * 120 for i in range(12))
+    expected_chunks = chunk_text(content, max_chars=3000)
+
+    async def retain(name: str):
+        who.set(name)
+        await memory_no_llm.retain_async(
+            bank_id=bank_id, content=content, document_id=document_id, request_context=request_context
+        )
+
+    async def stored_units() -> list[str]:
+        listing = await memory_no_llm.list_memory_units(
+            bank_id, document_id=document_id, limit=1000, request_context=request_context
+        )
+        return [r["text"] for r in listing["items"]]
+
+    try:
+        first = asyncio.create_task(retain("A"))
+
+        async def first_batch_committed() -> None:
+            # A cannot get past its first batch, so this ends as soon as that batch commits.
+            while True:
+                try:
+                    if await stored_units():
+                        return
+                except Exception:
+                    pass  # the bank is not created yet
+                assert not first.done()
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(first_batch_committed(), timeout=60)
+
+        second = asyncio.create_task(retain("B"))
+        await asyncio.wait_for(b_reached.wait(), timeout=60)
+        a_gate.set()
+        await first
+        b_gate.set()
+        await second
+
+        expected_writer = "_run_delta_db_work" if path == "delta" else "_run_mini_batch_db_work"
+        assert b_guard_writers, "B never reached the chunk guard, so the test proves nothing"
+        assert set(b_guard_writers) == {expected_writer}
+        unit_texts = await stored_units()
+        assert not {t[:80]: n for t, n in Counter(unit_texts).items() if n > 1}
+        assert len(unit_texts) == len(expected_chunks)
     finally:
         await memory_no_llm.delete_bank(bank_id, request_context=request_context)

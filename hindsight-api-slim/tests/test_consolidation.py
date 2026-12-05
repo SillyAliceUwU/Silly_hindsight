@@ -6,15 +6,13 @@ Note: Consolidation runs automatically after retain via SyncTaskBackend in tests
 
 import uuid
 from datetime import datetime, timezone
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from hindsight_api.config import _get_raw_config
 from hindsight_api.engine.consolidation.consolidator import (
     _aggregate_source_fields,
-    _build_response_model,
     _count_observations_for_scope,
     _find_related_observations,
     run_consolidation_job,
@@ -26,6 +24,21 @@ from hindsight_api.engine.reflect.tools import (
     tool_search_observations,
 )
 from tests.llm_judge import assert_meets_criteria
+from tests.consolidation_answers import batch_fact_ids, batch_fact_texts, fact_answer
+
+
+async def _unconsolidated(memory: MemoryEngine, bank_id: str, request_context) -> int:
+    """How many source facts are still waiting to be consolidated.
+
+    consolidation_state='pending' is the read API's name for the predicate these
+    tests used to spell out in SQL: consolidated_at IS NULL and a source fact type.
+    It additionally excludes facts whose consolidation permanently failed — the
+    stricter reading, and the one the assertions here actually mean.
+    """
+    page = await memory.list_memory_units(
+        bank_id=bank_id, consolidation_state="pending", limit=1, request_context=request_context
+    )
+    return page["total"]
 
 
 @pytest.fixture(autouse=True)
@@ -54,7 +67,7 @@ class TestConsolidationIntegration:
         bank_id = f"test-consolidation-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain a memory - consolidation runs automatically after
         await memory.retain_async(
@@ -63,22 +76,18 @@ class TestConsolidationIntegration:
             request_context=request_context,
         )
 
-        # Verify observation exists in memory_units
+        # Verify observation exists via the list API
         # (consolidation already ran as part of retain via SyncTaskBackend)
-        async with memory._pool.acquire() as conn:
-            observations = await conn.fetch(
-                """
-                SELECT id, text, proof_count, fact_type
-                FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                """,
-                bank_id,
+        observations = (
+            await memory.list_memory_units(
+                bank_id, fact_type="observation", limit=1000, request_context=request_context
             )
-            # With the deterministic mock, consolidation always produces observations
-            assert len(observations) >= 1, "Consolidation must create at least one observation"
-            obs = observations[0]
-            assert obs["proof_count"] >= 1
-            assert obs["fact_type"] == "observation"
+        )["items"]
+        # With the deterministic mock, consolidation always produces observations
+        assert len(observations) >= 1, "Consolidation must create at least one observation"
+        obs = observations[0]
+        assert obs["proof_count"] >= 1
+        assert obs["fact_type"] == "observation"
 
         # Cleanup
         await memory.delete_bank(bank_id, request_context=request_context)
@@ -89,7 +98,7 @@ class TestConsolidationIntegration:
         bank_id = f"test-consolidation-multi-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain first memory
         await memory.retain_async(
@@ -106,21 +115,16 @@ class TestConsolidationIntegration:
         )
 
         # Check observations after both retains
-        async with memory._pool.acquire() as conn:
-            observations = await conn.fetch(
-                """
-                SELECT id, text, proof_count
-                FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                ORDER BY proof_count DESC
-                """,
-                bank_id,
+        observations = (
+            await memory.list_memory_units(
+                bank_id, fact_type="observation", limit=1000, request_context=request_context
             )
+        )["items"]
 
-            # Must have at least one observation from consolidation
-            assert len(observations) >= 1, "Consolidation must create observations from retained memories"
-            assert all(obs["text"] for obs in observations)
-            assert all(obs["proof_count"] >= 1 for obs in observations)
+        # Must have at least one observation from consolidation
+        assert len(observations) >= 1, "Consolidation must create observations from retained memories"
+        assert all(obs["text"] for obs in observations)
+        assert all(obs["proof_count"] >= 1 for obs in observations)
 
         # Cleanup
         await memory.delete_bank(bank_id, request_context=request_context)
@@ -131,7 +135,7 @@ class TestConsolidationIntegration:
         bank_id = f"test-consolidation-empty-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Run consolidation without any memories
         result = await run_consolidation_job(
@@ -152,7 +156,7 @@ class TestConsolidationIntegration:
         bank_id = f"test-consolidation-timestamp-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain a memory - consolidation runs automatically
         await memory.retain_async(
@@ -198,7 +202,7 @@ class TestConsolidationIntegration:
         bank_id = f"test-consolidation-entities-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain a memory with a named entity
         await memory.retain_async(
@@ -208,31 +212,17 @@ class TestConsolidationIntegration:
         )
 
         # Check observation and its entity links
-        async with memory._pool.acquire() as conn:
-            observation = await conn.fetchrow(
-                """
-                SELECT id
-                FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                LIMIT 1
-                """,
-                bank_id,
-            )
+        observations = await memory.list_memory_units(
+            bank_id, fact_type="observation", limit=1, request_context=request_context
+        )
 
-            # Consolidation must create an observation
-            assert observation is not None, "Consolidation must create an observation"
+        # Consolidation must create an observation
+        assert observations["items"], "Consolidation must create an observation"
 
-            # Check if entity links were copied
-            entity_links = await conn.fetch(
-                """
-                SELECT entity_id
-                FROM unit_entities
-                WHERE unit_id = $1
-                """,
-                observation["id"],
-            )
-            # Observation should have inherited entity links from source memory
-            assert entity_links is not None
+        # An observation carries the entities of the facts it was drawn from, so the
+        # detail view is where the copied links show up.
+        observation = await memory.get_memory_unit(bank_id, observations["items"][0]["id"], request_context)
+        assert observation["entities"] is not None
 
         # Cleanup
         await memory.delete_bank(bank_id, request_context=request_context)
@@ -243,7 +233,7 @@ class TestConsolidationIntegration:
         bank_id = f"test-consolidation-recall-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain a memory - consolidation runs automatically
         await memory.retain_async(
@@ -267,6 +257,7 @@ class TestConsolidationIntegration:
         await memory.delete_bank(bank_id, request_context=request_context)
 
     @pytest.mark.asyncio
+    @pytest.mark.memory_backend_incompatible
     async def test_consolidation_uses_source_memory_ids(self, memory: MemoryEngine, request_context):
         """Test that observations use source_memory_ids (not memory_links) to track source facts.
 
@@ -280,7 +271,7 @@ class TestConsolidationIntegration:
         bank_id = f"test-consolidation-links-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain a memory - consolidation runs automatically
         await memory.retain_async(
@@ -346,7 +337,7 @@ class TestConsolidationIntegration:
         bank_id = f"test-consolidation-people-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Add facts about different people
         await memory.retain_async(
@@ -366,31 +357,25 @@ class TestConsolidationIntegration:
         )
 
         # Check observations - should have separate observations for each person
-        async with memory._pool.acquire() as conn:
-            observations = await conn.fetch(
-                """
-                SELECT id, text, source_memory_ids
-                FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                """,
-                bank_id,
+        observations = (
+            await memory.list_memory_units(
+                bank_id, fact_type="observation", limit=1000, request_context=request_context
             )
+        )["items"]
 
-            # Should have multiple observations (one per person/fact)
-            # Not everything merged into one
-            assert len(observations) >= 2, (
-                f"Expected multiple observations for different people, got {len(observations)}"
-            )
+        # Should have multiple observations (one per person/fact)
+        # Not everything merged into one
+        assert len(observations) >= 2, f"Expected multiple observations for different people, got {len(observations)}"
 
-            # Fast structural check first: no single observation should name more
-            # than one of {John, Mary, Bob}.  This catches the obvious failure mode
-            # cheaply without paying for a judge call per observation.
-            for obs in observations:
-                text = obs["text"].lower()
-                people_mentioned = sum(1 for name in ["john", "mary", "bob"] if name in text)
-                assert people_mentioned <= 1, f"Observation should not merge different people: {obs['text']}"
+        # Fast structural check first: no single observation should name more
+        # than one of {John, Mary, Bob}.  This catches the obvious failure mode
+        # cheaply without paying for a judge call per observation.
+        for obs in observations:
+            text = obs["text"].lower()
+            people_mentioned = sum(1 for name in ["john", "mary", "bob"] if name in text)
+            assert people_mentioned <= 1, f"Observation should not merge different people: {obs['text']}"
 
-            obs_listing = "\n".join(f"Observation {i + 1}: {obs['text']}" for i, obs in enumerate(observations))
+        obs_listing = "\n".join(f"Observation {i + 1}: {obs['text']}" for i, obs in enumerate(observations))
 
         # Semantic backup: catch the case where the LLM merges facts about different
         # people using pronouns or referent shifts that bypass the proper-noun check
@@ -432,7 +417,7 @@ class TestConsolidationIntegration:
         bank_id = f"test-consolidation-contradict-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Add initial fact
         await memory.retain_async(
@@ -443,15 +428,12 @@ class TestConsolidationIntegration:
         await memory.wait_for_background_tasks()
 
         # Check we have one observation
-        async with memory._pool.acquire() as conn:
-            obs_before = await conn.fetch(
-                """
-                SELECT id, text FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                """,
-                bank_id,
+        obs_before = (
+            await memory.list_memory_units(
+                bank_id, fact_type="observation", limit=1000, request_context=request_context
             )
-            count_before = len(obs_before)
+        )["items"]
+        count_before = len(obs_before)
 
         # Add contradicting fact (same person, same topic, opposite sentiment)
         await memory.retain_async(
@@ -462,29 +444,23 @@ class TestConsolidationIntegration:
         await memory.wait_for_background_tasks()
 
         # Check observations after consolidation
-        async with memory._pool.acquire() as conn:
-            observations = await conn.fetch(
-                """
-                SELECT id, text, source_memory_ids
-                FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                """,
-                bank_id,
-            )
+        observations = (
+            await memory.list_memory_units(bank_id, fact_type="observation", limit=500, request_context=request_context)
+        )["items"]
 
-            # The contradiction should be reflected in observations — either:
-            # 1. Merged into one observation with temporal context (e.g., "used to love, now hates")
-            # 2. The original observation updated to reflect the new state
-            # 3. Two separate observations capturing each state
-            # The key is that the contradiction is tracked, not ignored.
-            assert len(observations) >= 1, "Should have at least one observation after contradiction"
+        # The contradiction should be reflected in observations — either:
+        # 1. Merged into one observation with temporal context (e.g., "used to love, now hates")
+        # 2. The original observation updated to reflect the new state
+        # 3. Two separate observations capturing each state
+        # The key is that the contradiction is tracked, not ignored.
+        assert len(observations) >= 1, "Should have at least one observation after contradiction"
 
-            # Format as numbered list rather than pipe-separated — weaker judge
-            # models read pipe-joins as a single conflated statement.
-            obs_listing = "\n".join(f"Observation {i + 1}: {obs['text']}" for i, obs in enumerate(observations))
-            all_source_ids = []
-            for obs in observations:
-                all_source_ids.extend(obs["source_memory_ids"] or [])
+        # Format as numbered list rather than pipe-separated — weaker judge
+        # models read pipe-joins as a single conflated statement.
+        obs_listing = "\n".join(f"Observation {i + 1}: {obs['text']}" for i, obs in enumerate(observations))
+        all_source_ids = []
+        for obs in observations:
+            all_source_ids.extend(obs["source_memory_ids"])
 
         # Either the observations reference both sentiments (via text content) or the
         # consolidation linked both source memories together. The judge evaluates the
@@ -511,17 +487,17 @@ class TestConsolidationIntegration:
     async def test_consolidation_reduces_count_for_near_duplicate_facts(
         self, memory_real_llm: MemoryEngine, request_context
     ):
-        """Consolidation with a real LLM should merge near-duplicate facts.
+        """Consolidation with a real LLM should merge near-duplicate facts without losing any.
 
         MockLLM always emits one observation per fact — it never merges.  This test
         verifies that the real consolidation prompt actually collapses semantically
-        redundant information.  Three phrasings of the same email address should
-        yield fewer than three observations.
+        redundant information (three phrasings of the same email address) while every
+        distinct fact — the email, the role, the city — survives.
         """
         memory = memory_real_llm
         bank_id = f"test-consolidation-count-{uuid.uuid4().hex[:8]}"
         try:
-            await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
             # Three near-identical facts — same information, different wording
             for content in [
@@ -543,21 +519,30 @@ class TestConsolidationIntegration:
 
             await memory.wait_for_background_tasks()
 
-            async with memory._pool.acquire() as conn:
-                observations = await conn.fetch(
-                    "SELECT id, text FROM memory_units WHERE bank_id = $1 AND fact_type = 'observation' ORDER BY created_at",
-                    bank_id,
+            observations = (
+                await memory.list_memory_units(
+                    bank_id, fact_type="observation", limit=1000, request_context=request_context
                 )
+            )["items"]
 
-            obs_count = len(observations)
-            obs_texts = [o["text"] for o in observations]
-
-            # 5 input facts, 3 are near-duplicates — real consolidation must merge some
-            assert obs_count < 5, (
-                f"Expected fewer than 5 observations after merging near-duplicates. Got {obs_count}: {obs_texts}"
+            texts = [o["text"] for o in observations]
+            observation_list = "\n".join(f"{n}. {t}" for n, t in enumerate(texts, 1))
+            # How the model groups facts into observations is its call — it may fold the role
+            # and the city into one sentence — so the count of observations is not asserted
+            # (#6109). What must hold either way: the restated email collapsed, and no
+            # distinct fact was lost. The address is an identifier copied verbatim, so its
+            # presence is checked exactly; a judge reading for it passed lists without it.
+            with_email = [t for t in texts if "sarah@example.com" in t.lower()]
+            assert with_email, f"Consolidation lost the email fact. Observations:\n{observation_list}"
+            assert len(with_email) < 3, f"The three restated emails were not merged:\n{observation_list}"
+            await assert_meets_criteria(
+                response=observation_list,
+                criteria=(
+                    "The observations say that Sarah is a product manager AND that Sarah is based in "
+                    "Austin, Texas. Fail if either of the two is missing."
+                ),
+                context="Several facts may be folded into one observation; that is fine.",
             )
-            # The two distinct facts should still have representation
-            assert obs_count >= 2, f"Expected at least 2 observations for distinct facts. Got {obs_count}: {obs_texts}"
         finally:
             await memory.delete_bank(bank_id, request_context=request_context)
 
@@ -571,7 +556,7 @@ class TestConsolidationDisabled:
         bank_id = f"test-consolidation-disabled-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Disable observations for this bank via bank config
         await memory._config_resolver.update_bank_config(
@@ -607,7 +592,7 @@ class TestRecallObservationFactType:
         bank_id = f"test-recall-obs-type-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain a memory - consolidation runs automatically
         await memory.retain_async(
@@ -643,7 +628,7 @@ class TestRecallObservationFactType:
         bank_id = f"test-recall-mixed-types-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain memories - consolidation runs automatically
         await memory.retain_async(
@@ -680,7 +665,7 @@ class TestRecallObservationFactType:
         bank_id = f"test-recall-obs-trace-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain memory - consolidation creates observation
         await memory.retain_async(
@@ -754,25 +739,22 @@ class TestConsolidationTagRouting:
         bank_id = f"test-tag-same-scope-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain first memory with tags
         await self._retain_with_tags(memory, bank_id, "Alice likes coffee.", ["alice"], request_context)
 
         # Check observation has correct tags
-        async with memory._pool.acquire() as conn:
-            obs_before = await conn.fetch(
-                """
-                SELECT id, text, tags FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                """,
-                bank_id,
+        obs_before = (
+            await memory.list_memory_units(
+                bank_id, fact_type="observation", limit=1000, request_context=request_context
             )
-            count_before = len(obs_before)
-            if obs_before:
-                assert "alice" in (obs_before[0]["tags"] or []), (
-                    f"Expected observation to have 'alice' tag, got: {obs_before[0]['tags']}"
-                )
+        )["items"]
+        count_before = len(obs_before)
+        if obs_before:
+            assert "alice" in (obs_before[0]["tags"] or []), (
+                f"Expected observation to have 'alice' tag, got: {obs_before[0]['tags']}"
+            )
 
         # Retain related memory with same tags
         await self._retain_with_tags(
@@ -780,25 +762,22 @@ class TestConsolidationTagRouting:
         )
 
         # Check observations - should NOT have increased (same scope update)
-        async with memory._pool.acquire() as conn:
-            obs_after = await conn.fetch(
-                """
-                SELECT id, text, tags, source_memory_ids FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                """,
-                bank_id,
+        obs_after = (
+            await memory.list_memory_units(
+                bank_id, fact_type="observation", limit=1000, request_context=request_context
             )
+        )["items"]
 
-            # Count of observations should stay same or decrease (merge)
-            assert len(obs_after) <= count_before + 1, (
-                f"Same scope fact should update existing observation, not create new. "
-                f"Before: {count_before}, After: {len(obs_after)}"
-            )
+        # Count of observations should stay same or decrease (merge)
+        assert len(obs_after) <= count_before + 1, (
+            f"Same scope fact should update existing observation, not create new. "
+            f"Before: {count_before}, After: {len(obs_after)}"
+        )
 
-            # The observation(s) should still have alice tag
-            for obs in obs_after:
-                if "coffee" in obs["text"].lower() or "espresso" in obs["text"].lower():
-                    assert "alice" in (obs["tags"] or []), f"Updated observation should keep 'alice' tag: {obs['text']}"
+        # The observation(s) should still have alice tag
+        for obs in obs_after:
+            if "coffee" in obs["text"].lower() or "espresso" in obs["text"].lower():
+                assert "alice" in (obs["tags"] or []), f"Updated observation should keep 'alice' tag: {obs['text']}"
 
         # Cleanup
         await memory.delete_bank(bank_id, request_context=request_context)
@@ -817,7 +796,7 @@ class TestConsolidationTagRouting:
         bank_id = f"test-tag-global-absorb-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain untagged (global) memory
         await memory.retain_async(
@@ -828,48 +807,41 @@ class TestConsolidationTagRouting:
         await memory.wait_for_background_tasks()
 
         # Check untagged observation exists
-        async with memory._pool.acquire() as conn:
-            obs_before = await conn.fetch(
-                """
-                SELECT id, text, tags FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                """,
-                bank_id,
+        obs_before = (
+            await memory.list_memory_units(
+                bank_id, fact_type="observation", limit=1000, request_context=request_context
             )
-            count_before = len(obs_before)
-            # Should be untagged or have empty tags
-            if obs_before:
-                assert not obs_before[0]["tags"] or len(obs_before[0]["tags"]) == 0, (
-                    f"Expected untagged observation, got: {obs_before[0]['tags']}"
-                )
+        )["items"]
+        count_before = len(obs_before)
+        # Should be untagged or have empty tags
+        if obs_before:
+            assert not obs_before[0]["tags"] or len(obs_before[0]["tags"]) == 0, (
+                f"Expected untagged observation, got: {obs_before[0]['tags']}"
+            )
 
         # Retain scoped memory that relates to the global topic
         await self._retain_with_tags(memory, bank_id, "Pizza originated in Naples.", ["history"], request_context)
         await memory.wait_for_background_tasks()
 
         # Check - global observation should be updated OR new scoped observation created
-        async with memory._pool.acquire() as conn:
-            obs_after = await conn.fetch(
-                """
-                SELECT id, text, tags, source_memory_ids FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                ORDER BY created_at
-                """,
-                bank_id,
+        obs_after = (
+            await memory.list_memory_units(
+                bank_id, fact_type="observation", limit=1000, request_context=request_context
             )
+        )["items"]
 
-            # At least one observation should exist
-            assert len(obs_after) >= 1, "Expected at least one observation"
+        # At least one observation should exist
+        assert len(obs_after) >= 1, "Expected at least one observation"
 
-            # Check that global observation was updated (source_memory_ids increased)
-            # OR new observation was created with appropriate tags
-            global_observations = [o for o in obs_after if not o["tags"] or len(o["tags"]) == 0]
-            scoped_observations = [o for o in obs_after if o["tags"] and len(o["tags"]) > 0]
+        # Check that global observation was updated (source_memory_ids increased)
+        # OR new observation was created with appropriate tags
+        global_observations = [o for o in obs_after if not o["tags"] or len(o["tags"]) == 0]
+        scoped_observations = [o for o in obs_after if o["tags"] and len(o["tags"]) > 0]
 
-            # Either global was updated or scoped was created
-            assert len(global_observations) >= 1 or len(scoped_observations) >= 1, (
-                "Expected either global observation update or scoped observation creation"
-            )
+        # Either global was updated or scoped was created
+        assert len(global_observations) >= 1 or len(scoped_observations) >= 1, (
+            "Expected either global observation update or scoped observation creation"
+        )
 
         # Cleanup
         await memory.delete_bank(bank_id, request_context=request_context)
@@ -888,7 +860,7 @@ class TestConsolidationTagRouting:
         bank_id = f"test-tag-cross-scope-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain Alice's scoped memory
         await self._retain_with_tags(
@@ -897,15 +869,12 @@ class TestConsolidationTagRouting:
         await memory.wait_for_background_tasks()
 
         # Check Alice's observation exists with correct tags
-        async with memory._pool.acquire() as conn:
-            obs_alice = await conn.fetch(
-                """
-                SELECT id, text, tags FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                """,
-                bank_id,
+        obs_alice = (
+            await memory.list_memory_units(
+                bank_id, fact_type="observation", limit=1000, request_context=request_context
             )
-            count_before = len(obs_alice)
+        )["items"]
+        count_before = len(obs_alice)
 
         # Retain Bob's memory that relates to Alice's topic (cross-scope)
         await self._retain_with_tags(
@@ -914,28 +883,22 @@ class TestConsolidationTagRouting:
         await memory.wait_for_background_tasks()
 
         # Check observations
-        async with memory._pool.acquire() as conn:
-            obs_after = await conn.fetch(
-                """
-                SELECT id, text, tags, source_memory_ids FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                ORDER BY created_at
-                """,
-                bank_id,
+        obs_after = (
+            await memory.list_memory_units(
+                bank_id, fact_type="observation", limit=1000, request_context=request_context
             )
+        )["items"]
 
-            # Note: some LLMs may or may not consolidate cross-scope facts.
-            # Just verify structural correctness of any observations that exist.
+        # Note: some LLMs may or may not consolidate cross-scope facts.
+        # Just verify structural correctness of any observations that exist.
 
-            # If observations were created, ensure alice and bob are not merged into same observation
-            # (cross-scope merging should not produce an observation with both tags)
-            if obs_after:
-                observations_with_both = [
-                    o for o in obs_after if o["tags"] and "alice" in o["tags"] and "bob" in o["tags"]
-                ]
-                assert len(observations_with_both) == 0, (
-                    "Should not merge different scopes into one observation with both tags"
-                )
+        # If observations were created, ensure alice and bob are not merged into same observation
+        # (cross-scope merging should not produce an observation with both tags)
+        if obs_after:
+            observations_with_both = [o for o in obs_after if o["tags"] and "alice" in o["tags"] and "bob" in o["tags"]]
+            assert len(observations_with_both) == 0, (
+                "Should not merge different scopes into one observation with both tags"
+            )
 
         # Cleanup
         await memory.delete_bank(bank_id, request_context=request_context)
@@ -954,7 +917,7 @@ class TestConsolidationTagRouting:
         bank_id = f"test-tag-new-scoped-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain tagged memory (no existing observations)
         await self._retain_with_tags(
@@ -962,21 +925,18 @@ class TestConsolidationTagRouting:
         )
 
         # Check observation was created with correct tags
-        async with memory._pool.acquire() as conn:
-            observations = await conn.fetch(
-                """
-                SELECT id, text, tags FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                """,
-                bank_id,
+        observations = (
+            await memory.list_memory_units(
+                bank_id, fact_type="observation", limit=1000, request_context=request_context
             )
+        )["items"]
 
-            assert len(observations) >= 1, "Expected observation to be created"
+        assert len(observations) >= 1, "Expected observation to be created"
 
-            # The observation should have the fact's tags
-            obs = observations[0]
-            assert obs["tags"] is not None, "Observation should have tags"
-            assert "project_x" in obs["tags"], f"Observation should have 'project_x' tag, got: {obs['tags']}"
+        # The observation should have the fact's tags
+        obs = observations[0]
+        assert obs["tags"] is not None, "Observation should have tags"
+        assert "project_x" in obs["tags"], f"Observation should have 'project_x' tag, got: {obs['tags']}"
 
         # Cleanup
         await memory.delete_bank(bank_id, request_context=request_context)
@@ -996,7 +956,7 @@ class TestConsolidationTagRouting:
         bank_id = f"test-tag-untagged-update-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain scoped memory
         await self._retain_with_tags(
@@ -1013,22 +973,18 @@ class TestConsolidationTagRouting:
         await memory.wait_for_background_tasks()
 
         # Check observations
-        async with memory._pool.acquire() as conn:
-            observations = await conn.fetch(
-                """
-                SELECT id, text, tags, source_memory_ids FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                ORDER BY created_at
-                """,
-                bank_id,
+        observations = (
+            await memory.list_memory_units(
+                bank_id, fact_type="observation", limit=1000, request_context=request_context
             )
+        )["items"]
 
-            # Either alice's observation was updated OR a global observation was created
-            # This is valid LLM behavior - just verify no errors and structure is correct.
-            # Note: with some LLMs, a single simple fact may not generate an observation,
-            # so we don't assert a minimum count - just verify structural correctness if any exist.
-            for obs in observations:
-                assert obs["text"], "Observation should have text"
+        # Either alice's observation was updated OR a global observation was created
+        # This is valid LLM behavior - just verify no errors and structure is correct.
+        # Note: with some LLMs, a single simple fact may not generate an observation,
+        # so we don't assert a minimum count - just verify structural correctness if any exist.
+        for obs in observations:
+            assert obs["text"], "Observation should have text"
 
         # Cleanup
         await memory.delete_bank(bank_id, request_context=request_context)
@@ -1042,7 +998,7 @@ class TestConsolidationTagRouting:
         bank_id = f"test-tag-recall-filter-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain memories with different tags
         await self._retain_with_tags(memory, bank_id, "Alice works as a software engineer.", ["alice"], request_context)
@@ -1086,7 +1042,7 @@ class TestConsolidationTagRouting:
         bank_id = f"test-tag-multi-action-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Create global observation
         await memory.retain_async(
@@ -1099,15 +1055,12 @@ class TestConsolidationTagRouting:
         await self._retain_with_tags(memory, bank_id, "Alice drinks coffee every morning.", ["alice"], request_context)
 
         # Check observations before
-        async with memory._pool.acquire() as conn:
-            obs_before = await conn.fetch(
-                """
-                SELECT id, text, tags, source_memory_ids FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                """,
-                bank_id,
+        obs_before = (
+            await memory.list_memory_units(
+                bank_id, fact_type="observation", limit=1000, request_context=request_context
             )
-            count_before = len(obs_before)
+        )["items"]
+        count_before = len(obs_before)
 
         # Add fact that could relate to both
         await self._retain_with_tags(
@@ -1115,24 +1068,20 @@ class TestConsolidationTagRouting:
         )
 
         # Check observations after
-        async with memory._pool.acquire() as conn:
-            obs_after = await conn.fetch(
-                """
-                SELECT id, text, tags, source_memory_ids, proof_count FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                ORDER BY created_at
-                """,
-                bank_id,
+        obs_after = (
+            await memory.list_memory_units(
+                bank_id, fact_type="observation", limit=1000, request_context=request_context
             )
+        )["items"]
 
-            # Should have processed without errors
-            assert len(obs_after) >= 1, "Expected at least one observation"
+        # Should have processed without errors
+        assert len(obs_after) >= 1, "Expected at least one observation"
 
-            # Check that consolidation worked (either updates or maintains structure)
-            # The key is no errors and proper tag handling
-            for obs in obs_after:
-                assert obs["text"], "Observation should have text"
-                # Tags should be consistent (not mixing alice and bob, etc.)
+        # Check that consolidation worked (either updates or maintains structure)
+        # The key is no errors and proper tag handling
+        for obs in obs_after:
+            assert obs["text"], "Observation should have text"
+            # Tags should be consistent (not mixing alice and bob, etc.)
 
         # Cleanup
         await memory.delete_bank(bank_id, request_context=request_context)
@@ -1149,7 +1098,7 @@ class TestConsolidationTagRouting:
         bank_id = f"test-consolidation-dates-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Create a specific date in the past for testing
         past_date = datetime(2023, 6, 15, 10, 30, 0, tzinfo=timezone.utc)
@@ -1231,7 +1180,7 @@ class TestConsolidationTagRouting:
         bank_id = f"test-consolidation-temporal-range-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Define dates: first memory is from June 2023, second is from January 2024
         early_start = datetime(2023, 6, 1, 10, 0, 0, tzinfo=timezone.utc)
@@ -1362,7 +1311,7 @@ class TestObservationDrillDown:
         bank_id = f"test-obs-drilldown-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Store memories with specific details that get summarized in observation
         await memory.retain_async(
@@ -1406,6 +1355,9 @@ class TestObservationDrillDown:
                     bank_id=bank_id,
                     memory_ids=obs["source_fact_ids"][:2],  # Take first 2
                     depth="chunk",
+                    tags=None,
+                    tags_match="any",
+                    tag_groups=None,
                 )
 
             assert "results" in expand_result
@@ -1427,7 +1379,7 @@ class TestObservationDrillDown:
         bank_id = f"test-obs-source-ids-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Store two related memories
         await memory.retain_async(
@@ -1442,34 +1394,29 @@ class TestObservationDrillDown:
         )
 
         # Get the observation with source_memory_ids
-        async with memory._pool.acquire() as conn:
-            obs_rows = await conn.fetch(
-                """
-                SELECT id, text, proof_count, source_memory_ids
-                FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                """,
-                bank_id,
-            )
+        obs_rows = (
+            await memory.list_memory_units(bank_id, fact_type="observation", limit=500, request_context=request_context)
+        )["items"]
 
         assert obs_rows, "Consolidation must create observations"
 
         # Collect all source_memory_ids across all observations
         all_source_ids = []
         for obs in obs_rows:
-            all_source_ids.extend(obs["source_memory_ids"] or [])
+            all_source_ids.extend(obs["source_memory_ids"])
 
         assert all_source_ids, "Observations must have source_memory_ids"
 
-        # Verify source_memory_ids point to actual memories
-        async with memory._pool.acquire() as conn:
-            source_memories = await conn.fetch(
-                """
-                SELECT id, text FROM memory_units
-                WHERE id = ANY($1) AND fact_type IN ('world', 'experience')
-                """,
-                all_source_ids,
+        # Verify source_memory_ids point to actual memories. The list arm takes both
+        # source fact types at once, so the lineage is checked against the same set
+        # the SQL IN clause used to name.
+        source_facts = (
+            await memory.list_memory_units(
+                bank_id, fact_type=["world", "experience"], limit=500, request_context=request_context
             )
+        )["items"]
+        wanted = set(all_source_ids)
+        source_memories = [m for m in source_facts if m["id"] in wanted]
 
         assert len(source_memories) >= 1, (
             f"source_memory_ids should point to valid memories. IDs: {all_source_ids}, Found: {len(source_memories)}"
@@ -1509,7 +1456,7 @@ class TestHierarchicalRetrieval:
         bank_id = f"test-hierarchy-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain a memory - consolidation creates an observation
         await memory.retain_async(
@@ -1519,14 +1466,11 @@ class TestHierarchicalRetrieval:
         )
 
         # Verify observation was created
-        async with memory._pool.acquire() as conn:
-            obs_count = await conn.fetchval(
-                """
-                SELECT COUNT(*) FROM memory_units
-                WHERE bank_id = $1 AND fact_type = 'observation'
-                """,
-                bank_id,
+        obs_count = (
+            await memory.list_memory_units(
+                bank_id, fact_type="observation", limit=1000, request_context=request_context
             )
+        )["total"]
         assert obs_count >= 1, "Consolidation should have created an observation"
 
         # Create a mental model about John (higher quality, user-curated)
@@ -1542,7 +1486,7 @@ class TestHierarchicalRetrieval:
 
         # Search mental models - should find our mental model
         async with memory._pool.acquire() as conn:
-            query_embedding = memory.embeddings.encode(["What does John like?"])[0]
+            query_embedding = (await memory.embeddings.encode(["What does John like?"]))[0]
             mental_model_result = await tool_search_mental_models(
                 memory_engine=memory,
                 conn=conn,
@@ -1593,7 +1537,7 @@ class TestHierarchicalRetrieval:
         bank_id = f"test-hierarchy-fallback-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain a memory - consolidation creates an observation
         await memory.retain_async(
@@ -1604,7 +1548,7 @@ class TestHierarchicalRetrieval:
 
         # Search mental models - should find nothing
         async with memory._pool.acquire() as conn:
-            query_embedding = memory.embeddings.encode(["Where does Sarah work?"])[0]
+            query_embedding = (await memory.embeddings.encode(["Where does Sarah work?"]))[0]
             mental_model_result = await tool_search_mental_models(
                 memory_engine=memory,
                 conn=conn,
@@ -1646,7 +1590,7 @@ class TestHierarchicalRetrieval:
         bank_id = f"test-hierarchy-recall-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain some specific memories
         await memory.retain_async(
@@ -1710,7 +1654,7 @@ class TestMentalModelRefreshAfterConsolidation:
         bank_id = f"test-mm-refresh-trigger-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Create a mental model with refresh_after_consolidation trigger enabled
         mental_model = await memory.create_mental_model(
@@ -1791,7 +1735,7 @@ class TestMentalModelRefreshAfterConsolidation:
         bank_id = f"test-mm-no-refresh-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Create a mental model (default trigger is refresh_after_consolidation: false)
         mental_model = await memory.create_mental_model(
@@ -1870,7 +1814,7 @@ class TestMentalModelRefreshAfterConsolidation:
         bank_id = f"test-graph-obs-{uuid.uuid4().hex[:8]}"
 
         # Create the bank
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Retain content that will create world facts with shared entities
         # This should create facts that are linked by shared entities
@@ -1986,17 +1930,17 @@ async def test_consolidation_with_observations_mission(memory: "MemoryEngine", r
         memory._config_resolver._global_config = config
 
         try:
-            await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
             await memory.retain_async(
                 bank_id=bank_id,
                 content="Alice uses Python for data analysis and loves its simplicity.",
                 request_context=request_context,
             )
-            async with memory._pool.acquire() as conn:
-                observations = await conn.fetch(
-                    "SELECT id, text, fact_type FROM memory_units WHERE bank_id = $1 AND fact_type = 'observation'",
-                    bank_id,
+            observations = (
+                await memory.list_memory_units(
+                    bank_id, fact_type="observation", limit=1000, request_context=request_context
                 )
+            )["items"]
             assert isinstance(observations, list)
         finally:
             memory._config_resolver._global_config = original_global_config
@@ -2010,6 +1954,7 @@ async def test_consolidation_with_observations_mission(memory: "MemoryEngine", r
 
 
 @pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
 async def test_observation_scopes_explicit_multi_pass(memory: MemoryEngine, request_context):
     """Test that observation_scopes with an explicit list triggers separate consolidation passes.
 
@@ -2023,7 +1968,7 @@ async def test_observation_scopes_explicit_multi_pass(memory: MemoryEngine, requ
     """
     bank_id = f"test-obs-scopes-explicit-{uuid.uuid4().hex[:8]}"
 
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     # Retain a memory with two explicit observation scopes
     await memory.retain_batch_async(
@@ -2037,16 +1982,9 @@ async def test_observation_scopes_explicit_multi_pass(memory: MemoryEngine, requ
         request_context=request_context,
     )
 
-    async with memory._pool.acquire() as conn:
-        observations = await conn.fetch(
-            """
-            SELECT id, text, tags
-            FROM memory_units
-            WHERE bank_id = $1 AND fact_type = 'observation'
-            ORDER BY created_at
-            """,
-            bank_id,
-        )
+    observations = (
+        await memory.list_memory_units(bank_id, fact_type="observation", limit=1000, request_context=request_context)
+    )["items"]
 
     try:
         # Must have at least 2 observations (one per tag scope)
@@ -2073,6 +2011,7 @@ async def test_observation_scopes_explicit_multi_pass(memory: MemoryEngine, requ
 
 
 @pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
 async def test_observation_scopes_per_tag(memory: MemoryEngine, request_context):
     """Test that observation_scopes='per_tag' derives one pass per individual tag.
 
@@ -2081,7 +2020,7 @@ async def test_observation_scopes_per_tag(memory: MemoryEngine, request_context)
     """
     bank_id = f"test-obs-scopes-pertag-{uuid.uuid4().hex[:8]}"
 
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     await memory.retain_batch_async(
         bank_id=bank_id,
@@ -2095,16 +2034,9 @@ async def test_observation_scopes_per_tag(memory: MemoryEngine, request_context)
         request_context=request_context,
     )
 
-    async with memory._pool.acquire() as conn:
-        observations = await conn.fetch(
-            """
-            SELECT id, text, tags
-            FROM memory_units
-            WHERE bank_id = $1 AND fact_type = 'observation'
-            ORDER BY created_at
-            """,
-            bank_id,
-        )
+    observations = (
+        await memory.list_memory_units(bank_id, fact_type="observation", limit=1000, request_context=request_context)
+    )["items"]
 
     try:
         assert len(observations) >= 2, (
@@ -2133,7 +2065,7 @@ async def test_observation_scopes_combined(memory: MemoryEngine, request_context
     """
     bank_id = f"test-obs-scopes-combined-{uuid.uuid4().hex[:8]}"
 
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     await memory.retain_batch_async(
         bank_id=bank_id,
@@ -2147,16 +2079,9 @@ async def test_observation_scopes_combined(memory: MemoryEngine, request_context
         request_context=request_context,
     )
 
-    async with memory._pool.acquire() as conn:
-        observations = await conn.fetch(
-            """
-            SELECT id, text, tags
-            FROM memory_units
-            WHERE bank_id = $1 AND fact_type = 'observation'
-            ORDER BY created_at
-            """,
-            bank_id,
-        )
+    observations = (
+        await memory.list_memory_units(bank_id, fact_type="observation", limit=1000, request_context=request_context)
+    )["items"]
 
     try:
         assert len(observations) >= 1, "Expected at least 1 observation, got 0"
@@ -2178,6 +2103,7 @@ async def test_observation_scopes_combined(memory: MemoryEngine, request_context
 
 
 @pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
 async def test_observation_scopes_all_combinations(memory: MemoryEngine, request_context):
     """Test that observation_scopes='all_combinations' generates passes for every tag subset.
 
@@ -2187,7 +2113,7 @@ async def test_observation_scopes_all_combinations(memory: MemoryEngine, request
     """
     bank_id = f"test-obs-scopes-allcombos-{uuid.uuid4().hex[:8]}"
 
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     await memory.retain_batch_async(
         bank_id=bank_id,
@@ -2201,16 +2127,9 @@ async def test_observation_scopes_all_combinations(memory: MemoryEngine, request
         request_context=request_context,
     )
 
-    async with memory._pool.acquire() as conn:
-        observations = await conn.fetch(
-            """
-            SELECT id, text, tags
-            FROM memory_units
-            WHERE bank_id = $1 AND fact_type = 'observation'
-            ORDER BY created_at
-            """,
-            bank_id,
-        )
+    observations = (
+        await memory.list_memory_units(bank_id, fact_type="observation", limit=1000, request_context=request_context)
+    )["items"]
 
     try:
         # With 2 tags there are 3 subsets: {alice}, {ben}, {alice, ben}
@@ -2369,7 +2288,7 @@ class TestConsolidationSourceFactsConfig:
     async def test_consolidation_passes_source_facts_max_tokens_to_recall(self, memory: MemoryEngine, request_context):
         """consolidation_source_facts_max_tokens from config is forwarded to recall_async."""
         bank_id = f"test-sf-config-total-{uuid.uuid4().hex[:8]}"
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         raw = _get_raw_config()
         fake_config = type(raw)(
@@ -2399,12 +2318,43 @@ class TestConsolidationSourceFactsConfig:
             await memory.delete_bank(bank_id, request_context=request_context)
 
     @pytest.mark.asyncio
+    async def test_recall_with_precomputed_query_embedding_skips_embedder(self, memory: MemoryEngine, request_context):
+        """A recall handed its query vector uses it instead of embedding the query again (#5647)."""
+        from hindsight_api.engine import memory_engine as engine_mod
+
+        bank_id = f"test-precomputed-emb-{uuid.uuid4().hex[:8]}"
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+        [vector] = await engine_mod.embedding_utils.generate_embeddings_batch(
+            memory.embeddings, ["test query"], input_type="query"
+        )
+        try:
+            with patch.object(
+                engine_mod.embedding_utils,
+                "generate_embeddings_batch",
+                wraps=engine_mod.embedding_utils.generate_embeddings_batch,
+            ) as embed:
+                await _find_related_observations(
+                    memory_engine=memory,
+                    bank_id=bank_id,
+                    query="test query",
+                    request_context=request_context,
+                    query_embedding=vector,
+                )
+                embed.assert_not_called()
+                await _find_related_observations(
+                    memory_engine=memory, bank_id=bank_id, query="test query", request_context=request_context
+                )
+                embed.assert_called_once()
+        finally:
+            await memory.delete_bank(bank_id, request_context=request_context)
+
+    @pytest.mark.asyncio
     async def test_consolidation_passes_source_facts_per_obs_tokens_to_recall(
         self, memory: MemoryEngine, request_context
     ):
         """consolidation_source_facts_max_tokens_per_observation from config is forwarded to recall_async."""
         bank_id = f"test-sf-config-per-obs-{uuid.uuid4().hex[:8]}"
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         raw = _get_raw_config()
         fake_config = type(raw)(
@@ -2439,210 +2389,6 @@ class TestConsolidationSourceFactsConfig:
 # ---------------------------------------------------------------------------
 
 
-class TestBuildResponseModel:
-    """Unit tests for _build_response_model (consolidation response-model factory)."""
-
-    def test_no_limit_returns_base_model(self):
-        from hindsight_api.engine.consolidation.consolidator import _ConsolidationBatchResponse
-
-        for max_creates in (None, -1):
-            assert _build_response_model(max_creates) is _ConsolidationBatchResponse
-
-    def test_schema_contains_max_items_by_default(self):
-        for max_creates in (0, 3, 50):
-            schema = _build_response_model(max_creates).model_json_schema()
-            creates_prop = schema["properties"]["creates"]
-            assert creates_prop.get("maxItems") == max_creates
-
-    def test_schema_omits_max_items_when_unsupported(self):
-        """Regression for #2500: Bedrock rejects maxItems in response schemas."""
-        from hindsight_api.engine.consolidation.consolidator import _ConsolidationBatchResponse
-
-        for max_creates in (0, 3, 50):
-            model = _build_response_model(max_creates, supports_max_items=False)
-            assert model is _ConsolidationBatchResponse
-            assert "maxItems" not in model.model_json_schema()["properties"]["creates"]
-
-    def test_model_enforces_cap_by_default(self):
-        from pydantic import ValidationError
-
-        model = _build_response_model(2)
-        with pytest.raises(ValidationError):
-            model(
-                creates=[
-                    {"text": "obs1", "source_fact_ids": ["a"]},
-                    {"text": "obs2", "source_fact_ids": ["b"]},
-                    {"text": "obs3", "source_fact_ids": ["c"]},
-                ],
-                updates=[],
-                deletes=[],
-            )
-
-    def test_model_accepts_over_cap_when_max_items_unsupported(self):
-        model = _build_response_model(2, supports_max_items=False)
-        result = model(
-            creates=[
-                {"text": "obs1", "source_fact_ids": ["a"]},
-                {"text": "obs2", "source_fact_ids": ["b"]},
-                {"text": "obs3", "source_fact_ids": ["c"]},
-            ],
-            updates=[],
-            deletes=[],
-        )
-        assert len(result.creates) == 3
-
-    def test_updates_and_deletes_unconstrained(self):
-        """The creates cap never constrained updates or deletes (unchanged)."""
-        model = _build_response_model(0)
-        result = model(
-            creates=[],
-            updates=[
-                {"text": "updated", "observation_id": "x", "source_fact_ids": ["a"]},
-                {"text": "updated2", "observation_id": "y", "source_fact_ids": ["b"]},
-            ],
-            deletes=[{"observation_id": "z"}],
-        )
-        assert len(result.updates) == 2
-        assert len(result.deletes) == 1
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(("remaining_slots", "expected_creates"), [(0, 0), (2, 2)])
-    async def test_unsupported_max_items_still_truncates_creates(
-        self, remaining_slots: int, expected_creates: int
-    ) -> None:
-        """The operation config controls the schema while the runtime cap remains hard."""
-        from hindsight_api.engine.consolidation.consolidator import (
-            _consolidate_batch_with_llm,
-            _ConsolidationBatchResponse,
-            _CreateAction,
-        )
-
-        creates = [_CreateAction(text=f"observation {index}", source_fact_ids=[f"fact-{index}"]) for index in range(3)]
-        llm_config = SimpleNamespace(
-            _provider_impl=None,
-            call=AsyncMock(return_value=_ConsolidationBatchResponse(creates=creates)),
-        )
-        config = SimpleNamespace(
-            llm_output_language=None,
-            observations_mission=None,
-            llm_strict_schema_consolidation=False,
-            llm_supports_max_items=False,
-            consolidation_max_attempts=1,
-            consolidation_llm_max_retries=None,
-            consolidation_max_completion_tokens=None,
-        )
-
-        result = await _consolidate_batch_with_llm(
-            llm_config=llm_config,
-            memories=[{"id": "fact-0", "text": "a fact"}],
-            union_observations=[],
-            union_source_facts={},
-            config=config,
-            remaining_observation_slots=remaining_slots,
-            max_observations_per_scope=2,
-        )
-
-        response_model = llm_config.call.await_args.kwargs["response_format"]
-        assert response_model is _ConsolidationBatchResponse
-        assert len(result.creates) == expected_creates
-
-
-class TestDedupeUpdates:
-    """`_dedupe_updates` collapses LLM responses that target one observation_id
-    multiple times — without this, the second `_execute_update_action` call
-    silently overwrites the first (see horse-test trace, retain #9)."""
-
-    def _make_update(self, obs_id: str, text: str, source_fact_ids: list[str]):
-        from hindsight_api.engine.consolidation.consolidator import _UpdateAction
-
-        return _UpdateAction(text=text, observation_id=obs_id, source_fact_ids=source_fact_ids)
-
-    def test_empty_passes_through(self):
-        from hindsight_api.engine.consolidation.consolidator import _dedupe_updates
-
-        assert _dedupe_updates([], batch_label="t") == []
-
-    def test_single_update_passes_through(self):
-        from hindsight_api.engine.consolidation.consolidator import _dedupe_updates
-
-        u = self._make_update("obs-1", "one", ["fact-a"])
-        out = _dedupe_updates([u], batch_label="t")
-        assert len(out) == 1
-        assert out[0] is u  # same object, no copy on fast path
-
-    def test_distinct_observation_ids_kept_separately(self):
-        from hindsight_api.engine.consolidation.consolidator import _dedupe_updates
-
-        u1 = self._make_update("obs-1", "one", ["fact-a"])
-        u2 = self._make_update("obs-2", "two", ["fact-b"])
-        out = _dedupe_updates([u1, u2], batch_label="t")
-        ids = {u.observation_id for u in out}
-        assert ids == {"obs-1", "obs-2"}
-
-    def test_duplicate_observation_id_collapsed_keeping_last_text(self, caplog):
-        """The exact failure mode from horse-test retain #9: two updates to one
-        observation_id, both from the same fact, second silently clobbering
-        the first. After dedup we have one update with the last text and the
-        union of source_fact_ids."""
-        import logging
-
-        from hindsight_api.engine.consolidation.consolidator import _dedupe_updates
-
-        u1 = self._make_update("obs-shadow", "User owns a horse named Midnight.", ["fact-9"])
-        u2 = self._make_update("obs-shadow", "User owns a horse named Shadow.", ["fact-9"])
-
-        with caplog.at_level(logging.WARNING, logger="hindsight_api.engine.consolidation.consolidator"):
-            out = _dedupe_updates([u1, u2], batch_label="horse-batch-9")
-
-        assert len(out) == 1
-        merged = out[0]
-        assert merged.observation_id == "obs-shadow"
-        assert merged.text == "User owns a horse named Shadow.", "last text wins"
-        assert merged.source_fact_ids == ["fact-9"], "duplicate fact ids deduped via union"
-
-        # The collision must be logged loudly enough to surface in observability.
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert any("horse-batch-9" in r.message for r in warnings), (
-            "warning must include the batch label for traceability"
-        )
-        assert any("duplicate update" in r.message.lower() for r in warnings)
-
-    def test_source_fact_ids_union_preserves_order_and_deduplicates(self):
-        from hindsight_api.engine.consolidation.consolidator import _dedupe_updates
-
-        u1 = self._make_update("obs-1", "first", ["fact-a", "fact-b"])
-        u2 = self._make_update("obs-1", "second", ["fact-b", "fact-c"])
-        out = _dedupe_updates([u1, u2], batch_label="t")
-        assert len(out) == 1
-        assert out[0].source_fact_ids == ["fact-a", "fact-b", "fact-c"]
-
-    def test_three_way_collision_collapses_to_one(self):
-        from hindsight_api.engine.consolidation.consolidator import _dedupe_updates
-
-        u1 = self._make_update("obs-1", "v1", ["fact-a"])
-        u2 = self._make_update("obs-1", "v2", ["fact-b"])
-        u3 = self._make_update("obs-1", "v3", ["fact-c"])
-        out = _dedupe_updates([u1, u2, u3], batch_label="t")
-        assert len(out) == 1
-        assert out[0].text == "v3"
-        assert out[0].source_fact_ids == ["fact-a", "fact-b", "fact-c"]
-
-    def test_collisions_mixed_with_unique_updates(self):
-        from hindsight_api.engine.consolidation.consolidator import _dedupe_updates
-
-        u1 = self._make_update("obs-1", "one-a", ["fa1"])
-        u2 = self._make_update("obs-2", "two", ["fb"])
-        u3 = self._make_update("obs-1", "one-b", ["fa2"])
-        u4 = self._make_update("obs-3", "three", ["fc"])
-        out = _dedupe_updates([u1, u2, u3, u4], batch_label="t")
-        assert len(out) == 3
-        by_id = {u.observation_id: u for u in out}
-        assert by_id["obs-1"].text == "one-b"
-        assert by_id["obs-1"].source_fact_ids == ["fa1", "fa2"]
-        assert by_id["obs-2"].text == "two"
-        assert by_id["obs-3"].text == "three"
-
-
 def test_max_observations_per_scope_config():
     """Test that max_observations_per_scope is loaded from env and exposed as configurable."""
     import os
@@ -2671,10 +2417,11 @@ def test_max_observations_per_scope_default():
 
 
 @pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
 async def test_count_observations_for_scope(memory: MemoryEngine, request_context):
     """Test _count_observations_for_scope counts observations filtered by tags."""
     bank_id = f"test-count-obs-scope-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     try:
         async with memory._pool.acquire() as conn:
@@ -2733,7 +2480,6 @@ async def _insert_memories_with_tags(conn, bank_id: str, texts: list[str], tags:
 def _make_mock_llm_one_obs_per_fact():
     """Return a MockLLM that creates one observation per fact in the batch."""
     from hindsight_api.engine.consolidation.consolidator import (
-        _ConsolidationBatchResponse,
         _CreateAction,
     )
     from hindsight_api.engine.providers.mock_llm import MockLLM
@@ -2742,17 +2488,19 @@ def _make_mock_llm_one_obs_per_fact():
 
     def callback(messages, scope):
         if scope != "consolidation":
-            return _ConsolidationBatchResponse()
+            return fact_answer()
         # Parse all fact UUIDs from the prompt — one create per fact. Read only
         # the user message(s): consolidation sends the facts there, while the
         # stable (cacheable) system message carries example UUIDs in its OUTPUT
         # FORMAT samples that must not be mistaken for real facts.
-        import re
 
         prompt = "\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
-        fact_ids = re.findall(r"\[([0-9a-f-]{36})\]", prompt)
-        creates = [_CreateAction(text=f"Observation about fact {fid[:8]}", source_fact_ids=[fid]) for fid in fact_ids]
-        return _ConsolidationBatchResponse(creates=creates)
+        fact_ids = batch_fact_ids(prompt)
+        creates = [
+            _CreateAction(text=f"Observation about {batch_fact_texts(prompt)[fid]}", source_fact_ids=[fid])
+            for fid in fact_ids
+        ]
+        return fact_answer(creates=creates)
 
     mock_llm.set_response_callback(callback)
 
@@ -2762,10 +2510,11 @@ def _make_mock_llm_one_obs_per_fact():
 
 
 @pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
 async def test_max_observations_per_scope_limits_creates(memory: MemoryEngine, request_context):
     """Mock LLM tries to create 1 obs per fact; with limit=2, only 2 should exist after 5 facts."""
     bank_id = f"test-max-obs-limit-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     raw = _get_raw_config()
     fake_config = type(raw)(
@@ -2807,7 +2556,7 @@ async def test_max_observations_per_scope_limits_creates(memory: MemoryEngine, r
                 count = await _count_observations_for_scope(conn, bank_id, ["scope:test"])
                 assert count == 2, f"Expected exactly 2 observations (limit=2), got {count}"
 
-                # Verify the LLM was called and some creates were blocked by the response model
+                # Verify the LLM was called and some creates were cut by the cap
                 consolidation_calls = [c for c in mock_llm.get_mock_calls() if c["scope"] == "consolidation"]
                 assert len(consolidation_calls) >= 1, "LLM should have been called at least once"
         finally:
@@ -2818,6 +2567,7 @@ async def test_max_observations_per_scope_limits_creates(memory: MemoryEngine, r
 
 
 @pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
 async def test_max_observations_per_scope_zero_forbids_all_creates(memory: MemoryEngine, request_context):
     """limit=0 means "no new observations": consolidation must create none.
 
@@ -2826,7 +2576,7 @@ async def test_max_observations_per_scope_zero_forbids_all_creates(memory: Memor
     like unlimited — the inverse of the documented ``0 = no new observations``.
     """
     bank_id = f"test-max-obs-zero-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     raw = _get_raw_config()
     fake_config = type(raw)(
@@ -2871,17 +2621,17 @@ async def test_max_observations_per_scope_zero_forbids_all_creates(memory: Memor
 
 
 @pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
 async def test_max_observations_per_scope_allows_updates_at_capacity(memory: MemoryEngine, request_context):
     """At capacity, the LLM can still update existing observations."""
     from hindsight_api.engine.consolidation.consolidator import (
-        _ConsolidationBatchResponse,
         _CreateAction,
         _UpdateAction,
     )
     from hindsight_api.engine.providers.mock_llm import MockLLM
 
     bank_id = f"test-max-obs-updates-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     raw = _get_raw_config()
     fake_config = type(raw)(
@@ -2900,22 +2650,19 @@ async def test_max_observations_per_scope_allows_updates_at_capacity(memory: Mem
         def callback(messages, scope):
             nonlocal call_count, existing_obs_id
             if scope != "consolidation":
-                return _ConsolidationBatchResponse()
+                return fact_answer()
             call_count += 1
-            import re
 
             # Facts live in the user message; the system message (stable, cached)
             # carries example UUIDs in its OUTPUT samples — read user only.
             prompt = "\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
-            fact_ids = re.findall(r"\[([0-9a-f-]{36})\]", prompt)
+            fact_ids = batch_fact_ids(prompt)
             if call_count == 1 and fact_ids:
                 # First call: create an observation
-                return _ConsolidationBatchResponse(
-                    creates=[_CreateAction(text="Alice hikes.", source_fact_ids=[fact_ids[0]])]
-                )
+                return fact_answer(creates=[_CreateAction(text="Alice hikes.", source_fact_ids=[fact_ids[0]])])
             elif call_count >= 2 and fact_ids and existing_obs_id:
                 # Second+ call: update the existing observation
-                return _ConsolidationBatchResponse(
+                return fact_answer(
                     updates=[
                         _UpdateAction(
                             text="Alice hikes and runs trails.",
@@ -2924,7 +2671,7 @@ async def test_max_observations_per_scope_allows_updates_at_capacity(memory: Mem
                         )
                     ]
                 )
-            return _ConsolidationBatchResponse()
+            return fact_answer()
 
         mock_llm.set_response_callback(callback)
         wrapper = MagicMock()
@@ -2971,10 +2718,11 @@ async def test_max_observations_per_scope_allows_updates_at_capacity(memory: Mem
 
 
 @pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
 async def test_max_observations_per_scope_no_tags_skips_limit(memory: MemoryEngine, request_context):
     """With limit=1, memories with no tags should bypass the limit and create freely."""
     bank_id = f"test-max-obs-no-tags-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     raw = _get_raw_config()
     fake_config = type(raw)(
@@ -3006,12 +2754,12 @@ async def test_max_observations_per_scope_no_tags_skips_limit(memory: MemoryEngi
                 await run_consolidation_job(memory_engine=memory, bank_id=bank_id, request_context=request_context)
 
             # No tag limit should apply — all 3 observations should be created
-            async with memory._pool.acquire() as conn:
-                obs = await conn.fetch(
-                    "SELECT id FROM memory_units WHERE bank_id = $1 AND fact_type = 'observation'",
-                    bank_id,
+            total = (
+                await memory.list_memory_units(
+                    bank_id, fact_type="observation", limit=1000, request_context=request_context
                 )
-                assert len(obs) == 3, f"Expected 3 observations (no limit for no-tag), got {len(obs)}"
+            )["total"]
+            assert total == 3, f"Expected 3 observations (no limit for no-tag), got {total}"
         finally:
             memory._config_resolver._global_config = original_global_config
             memory._consolidation_llm_config = original_llm
@@ -3020,10 +2768,11 @@ async def test_max_observations_per_scope_no_tags_skips_limit(memory: MemoryEngi
 
 
 @pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
 async def test_max_observations_unlimited_default(memory: MemoryEngine, request_context):
     """With default config (-1), all creates go through."""
     bank_id = f"test-max-obs-unlimited-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     try:
         wrapper, mock_llm = _make_mock_llm_one_obs_per_fact()
@@ -3053,10 +2802,11 @@ async def test_max_observations_unlimited_default(memory: MemoryEngine, request_
 
 
 @pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
 async def test_targeted_consolidation_filters_by_scopes(memory: MemoryEngine, request_context):
     """Consolidation with observation_scopes only processes memories matching those scopes."""
     bank_id = f"test-targeted-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     wrapper, mock_llm = _make_mock_llm_one_obs_per_fact()
     original_llm = memory._consolidation_llm_config
@@ -3085,17 +2835,10 @@ async def test_targeted_consolidation_filters_by_scopes(memory: MemoryEngine, re
             alice_obs = await _count_observations_for_scope(conn, bank_id, ["user:alice"])
             assert alice_obs == 1
 
-            # Bob and Charlie should still be unconsolidated
-            unconsolidated = await conn.fetchval(
-                """
-                SELECT COUNT(*) FROM memory_units
-                WHERE bank_id = $1
-                  AND consolidated_at IS NULL
-                  AND fact_type IN ('experience', 'world')
-                """,
-                bank_id,
-            )
-            assert unconsolidated == 2
+        # Bob and Charlie should still be unconsolidated. consolidation_state='pending'
+        # is the read API's name for this predicate; it also excludes facts whose
+        # consolidation failed, which is the stricter (and here equivalent) reading.
+        assert await _unconsolidated(memory, bank_id, request_context) == 2
 
         # Now consolidate bob
         result = await run_consolidation_job(
@@ -3107,27 +2850,18 @@ async def test_targeted_consolidation_filters_by_scopes(memory: MemoryEngine, re
         assert result["memories_processed"] == 1
 
         # Charlie still unconsolidated
-        async with memory._pool.acquire() as conn:
-            unconsolidated = await conn.fetchval(
-                """
-                SELECT COUNT(*) FROM memory_units
-                WHERE bank_id = $1
-                  AND consolidated_at IS NULL
-                  AND fact_type IN ('experience', 'world')
-                """,
-                bank_id,
-            )
-            assert unconsolidated == 1
+        assert await _unconsolidated(memory, bank_id, request_context) == 1
     finally:
         memory._consolidation_llm_config = original_llm
         await memory.delete_bank(bank_id, request_context=request_context)
 
 
 @pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
 async def test_targeted_consolidation_multiple_scopes(memory: MemoryEngine, request_context):
     """Consolidation with multiple observation_scopes matches memories in any scope."""
     bank_id = f"test-targeted-multi-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     wrapper, mock_llm = _make_mock_llm_one_obs_per_fact()
     original_llm = memory._consolidation_llm_config
@@ -3151,27 +2885,18 @@ async def test_targeted_consolidation_multiple_scopes(memory: MemoryEngine, requ
         assert result["observations_created"] == 2
 
         # Bob still unconsolidated
-        async with memory._pool.acquire() as conn:
-            unconsolidated = await conn.fetchval(
-                """
-                SELECT COUNT(*) FROM memory_units
-                WHERE bank_id = $1
-                  AND consolidated_at IS NULL
-                  AND fact_type IN ('experience', 'world')
-                """,
-                bank_id,
-            )
-            assert unconsolidated == 1
+        assert await _unconsolidated(memory, bank_id, request_context) == 1
     finally:
         memory._consolidation_llm_config = original_llm
         await memory.delete_bank(bank_id, request_context=request_context)
 
 
 @pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
 async def test_targeted_consolidation_no_scopes_processes_all(memory: MemoryEngine, request_context):
     """Consolidation without observation_scopes processes all unconsolidated memories (backward compat)."""
     bank_id = f"test-targeted-all-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     wrapper, mock_llm = _make_mock_llm_one_obs_per_fact()
     original_llm = memory._consolidation_llm_config
@@ -3197,10 +2922,11 @@ async def test_targeted_consolidation_no_scopes_processes_all(memory: MemoryEngi
 
 
 @pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
 async def test_targeted_consolidation_contains_semantics(memory: MemoryEngine, request_context):
     """Scope ["user:alice"] matches memories tagged ["user:alice", "team:eng"] (contains)."""
     bank_id = f"test-targeted-contains-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     wrapper, mock_llm = _make_mock_llm_one_obs_per_fact()
     original_llm = memory._consolidation_llm_config
@@ -3231,7 +2957,7 @@ async def test_targeted_consolidation_contains_semantics(memory: MemoryEngine, r
 async def test_enable_auto_consolidation_flag(memory: MemoryEngine, request_context):
     """When enable_auto_consolidation is False, retain does not trigger consolidation."""
     bank_id = f"test-auto-consol-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     raw = _get_raw_config()
     fake_config = type(raw)(
@@ -3253,23 +2979,15 @@ async def test_enable_auto_consolidation_flag(memory: MemoryEngine, request_cont
         )
 
         # Check that memories are NOT consolidated
-        async with memory._pool.acquire() as conn:
-            unconsolidated = await conn.fetchval(
-                """
-                SELECT COUNT(*) FROM memory_units
-                WHERE bank_id = $1
-                  AND consolidated_at IS NULL
-                  AND fact_type IN ('experience', 'world')
-                """,
-                bank_id,
-            )
-            assert unconsolidated > 0, "Memories should remain unconsolidated when auto consolidation is disabled"
+        unconsolidated = await _unconsolidated(memory, bank_id, request_context)
+        assert unconsolidated > 0, "Memories should remain unconsolidated when auto consolidation is disabled"
 
-            observations = await conn.fetchval(
-                "SELECT COUNT(*) FROM memory_units WHERE bank_id = $1 AND fact_type = 'observation'",
-                bank_id,
+        observations = (
+            await memory.list_memory_units(
+                bank_id, fact_type="observation", limit=1000, request_context=request_context
             )
-            assert observations == 0, "No observations should be created when auto consolidation is disabled"
+        )["total"]
+        assert observations == 0, "No observations should be created when auto consolidation is disabled"
     finally:
         memory._config_resolver._global_config = original_global_config
         await memory.delete_bank(bank_id, request_context=request_context)
@@ -3296,7 +3014,7 @@ def test_consolidation_prompt_split_is_cacheable_and_complete():
     assert "{facts_text}" not in sys_prompt
     assert "{observations_text}" not in sys_prompt
     # JSON examples are unescaped (single braces), i.e. .format() ran.
-    assert '{"creates"' in sys_prompt
+    assert '{"facts"' in sys_prompt
     assert "{{" not in sys_prompt
     # The stable observation-format boilerplate lives in the cached prefix.
     assert "proof_count" in sys_prompt
@@ -3330,6 +3048,7 @@ def test_consolidation_prompt_split_is_cacheable_and_complete():
 
 
 @pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
 async def test_create_observation_populates_search_vector_native(memory, request_context):
     """Observations created via consolidation must have search_vector populated
     when text_search_extension == 'native', so BM25 retrieval finds them."""
@@ -3340,7 +3059,7 @@ async def test_create_observation_populates_search_vector_native(memory, request
         pytest.skip("Only applies to native text search backend")
 
     bank_id = f"test-search-vector-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     await memory.retain_async(
         bank_id=bank_id,
@@ -3363,3 +3082,160 @@ async def test_create_observation_populates_search_vector_native(memory, request
     assert row["search_vector"] is not None, "search_vector must be populated for BM25 retrieval under native backend"
 
     await memory.delete_bank(bank_id, request_context=request_context)
+
+
+@pytest.mark.asyncio
+async def test_consolidation_strategy_source_facts_limits_reach_the_scope_recall(memory: MemoryEngine, request_context):
+    """A consolidation strategy's source-facts token limits apply to its scope's pass.
+
+    The limits are consumed by the related-observation recall, which used to resolve
+    the bank config on its own — so a per-scope override would have been silently
+    ignored there while the mission beside it applied. This runs a real fan-out
+    consolidation and checks what each scope's recall was actually given.
+    """
+    bank_id = f"test-strategy-sf-{uuid.uuid4().hex[:8]}"
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+    bank_defaults = await memory._config_resolver.resolve_full_config(bank_id, request_context)
+    await memory.update_bank_config(
+        bank_id,
+        {
+            "consolidation_strategies": [
+                {
+                    "scopes": [{"tags": ["company:*"]}],
+                    "consolidation_source_facts_max_tokens": 777,
+                    "consolidation_source_facts_max_tokens_per_observation": 77,
+                }
+            ]
+        },
+        request_context=request_context,
+    )
+
+    try:
+        with patch.object(memory, "recall_async", wraps=memory.recall_async) as mock_recall:
+            await memory.retain_batch_async(
+                bank_id=bank_id,
+                contents=[
+                    {
+                        "content": "Dana met the Northwind founders; they are moving to open-weight models.",
+                        "tags": ["user:dana", "company:acme"],
+                        "observation_scopes": [["user:dana"], ["company:acme"]],
+                    }
+                ],
+                request_context=request_context,
+            )
+
+        limits_by_scope = {
+            tuple(call.kwargs["tags"]): (
+                call.kwargs["max_source_facts_tokens"],
+                call.kwargs["max_source_facts_tokens_per_observation"],
+            )
+            for call in mock_recall.call_args_list
+            if call.kwargs.get("fact_type") == ["observation"] and call.kwargs.get("tags")
+        }
+
+        assert limits_by_scope[("company:acme",)] == (777, 77)
+        assert limits_by_scope[("user:dana",)] == (
+            bank_defaults.consolidation_source_facts_max_tokens,
+            bank_defaults.consolidation_source_facts_max_tokens_per_observation,
+        ), "a scope no strategy claims keeps the bank-wide limits"
+    finally:
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+
+def test_action_source_fact_ids_drop_repeats():
+    """A looping model can repeat one fact id thousands of times (#4799); keep each once, in order."""
+    from hindsight_api.engine.consolidation.consolidator import _CreateAction, _UpdateAction
+
+    ids = ["a"] * 1000 + ["b", "a", "c"]
+    assert _CreateAction(text="t", source_fact_ids=ids).source_fact_ids == ["a", "b", "c"]
+    assert _UpdateAction(text="t", observation_id="o", source_fact_ids=ids).source_fact_ids == ["a", "b", "c"]
+    assert _CreateAction(text="t", source_fact_ids="a").source_fact_ids == ["a"]
+
+
+def test_build_observations_for_llm_shows_each_source_once():
+    """Rows written before #4799 may repeat ids; the prompt must not repeat the fact text per copy."""
+    from hindsight_api.engine.consolidation.consolidator import _build_observations_for_llm
+    from hindsight_api.engine.response_models import MemoryFact
+
+    obs = MemoryFact(id="obs", text="Alice hikes.", fact_type="observation", source_fact_ids=["f1"] * 3000 + ["f2"])
+    facts = {fid: MemoryFact(id=fid, text=f"fact {fid}", fact_type="experience") for fid in ("f1", "f2")}
+
+    [serialized] = _build_observations_for_llm([obs], facts)
+
+    assert serialized["proof_count"] == 2
+    assert [m["text"] for m in serialized["source_memories"]] == ["fact f1", "fact f2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
+async def test_repeated_source_ids_are_stored_once(memory: MemoryEngine, request_context):
+    """Repeated ids in an LLM create/update, and duplicates already on the row, are stored once (#4799)."""
+
+    from hindsight_api.engine.consolidation.consolidator import (
+        _CreateAction,
+        _UpdateAction,
+    )
+    from hindsight_api.engine.providers.mock_llm import MockLLM
+
+    bank_id = f"test-dup-src-{uuid.uuid4().hex[:8]}"
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+    obs_id = None
+
+    def callback(messages, scope):
+        if scope != "consolidation":
+            return fact_answer()
+        prompt = "\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
+        fact_ids = batch_fact_ids(prompt)
+        if not fact_ids:
+            return fact_answer()
+        if obs_id is None:
+            return fact_answer(creates=[_CreateAction(text="Alice hikes.", source_fact_ids=[fact_ids[0]] * 50)])
+        return fact_answer(
+            updates=[
+                _UpdateAction(
+                    text="Alice hikes and runs trails.",
+                    observation_id=str(obs_id),
+                    source_fact_ids=[fact_ids[0]] * 50,
+                )
+            ]
+        )
+
+    mock_llm = MockLLM(provider="mock", api_key="", base_url="", model="mock-model")
+    mock_llm.set_response_callback(callback)
+    wrapper = MagicMock()
+    wrapper.with_config.return_value = mock_llm
+    original_llm = memory._consolidation_llm_config
+    memory._consolidation_llm_config = wrapper
+
+    try:
+        async with memory._pool.acquire() as conn:
+            [first] = await _insert_memories_with_tags(conn, bank_id, ["Alice loves hiking."])
+        await run_consolidation_job(memory_engine=memory, bank_id=bank_id, request_context=request_context)
+
+        [obs] = (await memory.list_memory_units(bank_id, fact_type="observation", request_context=request_context))[
+            "items"
+        ]
+        assert obs["source_memory_ids"] == [str(first)]
+        assert obs["proof_count"] == 1
+        obs_id = obs["id"]
+
+        async with memory._pool.acquire() as conn:
+            # Forge a row written before the fix (one source repeated many times);
+            # no public API can produce this state any more.
+            await conn.execute(
+                "UPDATE memory_units SET source_memory_ids = $1, proof_count = 200 WHERE id = $2",
+                [first] * 200,
+                uuid.UUID(obs_id),
+            )
+            [second] = await _insert_memories_with_tags(conn, bank_id, ["Alice runs on trails."])
+        await run_consolidation_job(memory_engine=memory, bank_id=bank_id, request_context=request_context)
+
+        [obs] = (await memory.list_memory_units(bank_id, fact_type="observation", request_context=request_context))[
+            "items"
+        ]
+        assert "trails" in obs["text"]
+        assert obs["source_memory_ids"] == [str(first), str(second)]
+        assert obs["proof_count"] == 2
+    finally:
+        memory._consolidation_llm_config = original_llm
+        await memory.delete_bank(bank_id, request_context=request_context)
